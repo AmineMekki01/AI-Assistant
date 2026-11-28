@@ -24,4 +24,6 @@ echo "🎯 Make sure the React frontend is running:"
 echo "   cd ../jarvis-ui && npm run dev"
 echo ""
 
-python main.py "$@"
+# Also save output so it can be inspected later (~/.jarvis/last_run.log).
+mkdir -p "$HOME/.jarvis"
+python -u main.py "$@" 2>&1 | tee "$HOME/.jarvis/last_run.log"

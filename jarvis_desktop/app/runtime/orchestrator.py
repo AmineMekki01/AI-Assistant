@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -17,6 +18,10 @@ _DEFAULT_EXCLUDED_TOOLS = {"delegate_to_startup_briefing"}
 
 
 EventCallback = Callable[[str, Dict[str, Any]], None]
+SentenceCallback = Callable[[str], None]
+
+# ponytail: naive splitter, "Mr. Smith" splits early. Fine for speech pacing.
+_SENTENCE_END = re.compile(r"[.!?…](?=\s)")
 
 
 class Orchestrator:
@@ -57,8 +62,14 @@ class Orchestrator:
         *,
         context: str = "",
         on_event: Optional[EventCallback] = None,
+        on_sentence: Optional[SentenceCallback] = None,
     ) -> str:
-        """Plan + act on one user utterance and return the spoken reply text."""
+        """Plan + act on one user utterance and return the spoken reply text.
+
+        ``on_sentence`` receives each complete sentence of the final answer as
+        it streams, so the voice layer can start speaking before the reply is
+        finished. Fallback/error strings are only returned, never streamed.
+        """
         user_text = (user_text or "").strip()
         if not user_text:
             return ""
@@ -84,7 +95,7 @@ class Orchestrator:
             log.info("orchestrator.turn.start", task_preview=_preview(user_text))
 
             final_text = await self._run_tool_loop(
-                client, messages, tool_schemas, tools_called, on_event
+                client, messages, tool_schemas, tools_called, on_event, on_sentence
             )
 
             duration = round(time.perf_counter() - t0, 3)
@@ -106,11 +117,14 @@ class Orchestrator:
         tool_schemas: List[Dict[str, Any]],
         tools_called: List[str],
         on_event: Optional[EventCallback],
+        on_sentence: Optional[SentenceCallback] = None,
     ) -> str:
         for iteration in range(self.max_iterations):
             try:
-                resp = await client.chat.completions.create(
-                    model=self._model or _default_model(),
+                content, tool_calls = await self._stream_completion(
+                    client,
+                    on_sentence,
+                    model=self._model_for(iteration),
                     messages=messages,
                     tools=tool_schemas or None,
                     tool_choice="auto" if tool_schemas else "none",
@@ -119,38 +133,29 @@ class Orchestrator:
                 log.error("orchestrator.llm_error", iteration=iteration, error=str(e))
                 return "Something went wrong while I was thinking that through."
 
-            choice = resp.choices[0].message
-            tool_calls = choice.tool_calls or []
-
-            assistant_entry: Dict[str, Any] = {
-                "role": "assistant",
-                "content": choice.content or "",
-            }
+            assistant_entry: Dict[str, Any] = {"role": "assistant", "content": content}
             if tool_calls:
                 assistant_entry["tool_calls"] = [
                     {
-                        "id": tc.id,
+                        "id": tc["id"],
                         "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments or "{}",
-                        },
+                        "function": {"name": tc["name"], "arguments": tc["arguments"] or "{}"},
                     }
                     for tc in tool_calls
                 ]
             messages.append(assistant_entry)
 
             if not tool_calls:
-                return (choice.content or "").strip() or "I'm not sure how to help with that."
+                return content.strip() or "I'm not sure how to help with that."
 
-            tools_called.extend(tc.function.name for tc in tool_calls)
+            tools_called.extend(tc["name"] for tc in tool_calls)
             results = await asyncio.gather(
                 *(self._execute_tool_call(tc, on_event) for tc in tool_calls)
             )
             for tc, output in results:
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": tc.id,
+                    "tool_call_id": tc["id"],
                     "content": output,
                 })
 
@@ -163,24 +168,63 @@ class Orchestrator:
             ),
         })
         try:
-            final = await client.chat.completions.create(
-                model=self._model or _default_model(),
+            content, _ = await self._stream_completion(
+                client,
+                on_sentence,
+                model=self._model_for(self.max_iterations),
                 messages=messages,
                 tool_choice="none",
             )
-            return (
-                (final.choices[0].message.content or "").strip()
-                or "I couldn't quite pin that down in time."
-            )
+            return content.strip() or "I couldn't quite pin that down in time."
         except Exception as e:
             log.error("orchestrator.final_llm_error", error=str(e))
             return "I couldn't quite pin that down in time."
 
-    async def _execute_tool_call(self, tc, on_event: Optional[EventCallback]) -> tuple[Any, str]:
-        tool_name = tc.function.name
+    async def _stream_completion(
+        self, client, on_sentence: Optional[SentenceCallback], **kwargs
+    ) -> tuple[str, List[Dict[str, str]]]:
+        """Stream one completion; return (content, tool_calls).
+
+        Sentences are pushed to ``on_sentence`` only while no tool call has
+        appeared, so a tool round never gets spoken.
+        """
+        stream = await client.chat.completions.create(stream=True, **kwargs)
+        content = ""
+        spoken_upto = 0
+        calls: Dict[int, Dict[str, str]] = {}
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            for tc in delta.tool_calls or []:
+                slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function:
+                    slot["name"] += tc.function.name or ""
+                    slot["arguments"] += tc.function.arguments or ""
+            if delta.content:
+                content += delta.content
+                if on_sentence and not calls:
+                    spoken_upto = _flush_sentences(content, spoken_upto, on_sentence)
+        if on_sentence and not calls:
+            tail = content[spoken_upto:].strip()
+            if tail:
+                on_sentence(tail)
+        return content, [calls[i] for i in sorted(calls)]
+
+    def _model_for(self, iteration: int) -> str:
+        """Escalate to the strong model once a turn needs a 3rd round (2+ tool rounds)."""
+        strong = os.getenv("OPENAI_ORCHESTRATOR_MODEL_STRONG")
+        if strong and iteration >= 2:
+            return strong
+        return self._model or _default_model()
+
+    async def _execute_tool_call(self, tc: Dict[str, str], on_event: Optional[EventCallback]) -> tuple[Any, str]:
+        tool_name = tc["name"]
 
         try:
-            args = json.loads(tc.function.arguments or "{}")
+            args = json.loads(tc["arguments"] or "{}")
         except json.JSONDecodeError:
             args = {}
 
@@ -271,11 +315,12 @@ class Orchestrator:
             self._system_prompt = _build_system_prompt()
         return self._system_prompt
 
-    @classmethod
-    def _get_client(cls):
-        from openai import AsyncOpenAI
+    def _get_client(self):
+        if self._client is None:
+            from openai import AsyncOpenAI
 
-        return AsyncOpenAI()
+            self._client = AsyncOpenAI()
+        return self._client
 
 
 
@@ -332,6 +377,19 @@ def _default_model() -> str:
         or os.getenv("OPENAI_AGENT_MODEL")
         or "gpt-5.4-nano"
     )
+
+
+def _flush_sentences(text: str, start: int, emit: SentenceCallback) -> int:
+    """Emit every complete sentence in ``text[start:]``; return the new offset."""
+    last = None
+    for m in _SENTENCE_END.finditer(text, start):
+        last = m.end()
+    if last is None:
+        return start
+    chunk = text[start:last].strip()
+    if chunk:
+        emit(chunk)
+    return last
 
 
 def _preview(value: Any, limit: int = 200) -> str:

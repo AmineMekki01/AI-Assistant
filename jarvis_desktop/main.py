@@ -20,6 +20,12 @@ from dotenv import load_dotenv
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 NATIVE_MIC_RESUME_DELAY_SECONDS = 0.2
+# Silero VAD speech probabilities (0..1). Start needs confident speech; once
+# recording, anything above KEEP counts as still talking.
+VAD_START_THRESHOLD = float(os.getenv("JARVIS_VAD_START_THRESHOLD", "0.6"))
+VAD_KEEP_THRESHOLD = float(os.getenv("JARVIS_VAD_KEEP_THRESHOLD", "0.35"))
+# With semantic turns the server decides the end; this is only a safety net.
+SEMANTIC_FALLBACK_SILENCE_SECONDS = 3.0
 
 env_path = SCRIPT_DIR / ".env"
 if env_path.exists():
@@ -30,7 +36,7 @@ else:
 
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from app.core.realtime_session import RealtimeSession
+from app.core.realtime_session import RealtimeSession, semantic_turns_enabled
 from app.core.config import get_settings
 from app.core import music_state
 from app.core.websocket_bridge import create_bridge, get_bridge
@@ -64,6 +70,8 @@ class JarvisWebSocketApp:
         self._native_background_energy = 0.0
         self._native_pre_roll_audio: deque[bytes] = deque(maxlen=6)
         self._native_speech_streak = 0
+        self._server_turn_ended = threading.Event()
+        self._live_streamed_turn = False
         self._native_voice_last_status = ""
         self._native_voice_last_skip_reason = ""
         self._native_voice_last_heartbeat = 0.0
@@ -86,6 +94,12 @@ class JarvisWebSocketApp:
         # utterance is routed through it; the Realtime model is voice-only.
         self.orchestrator = Orchestrator()
         self._orchestrator_turn_in_progress = False
+        self._pending_orchestrator_text: str | None = None
+        self._current_turn_text = ""
+        self._current_turn_future = None
+        self._current_turn_spoke = False
+        # ponytail: plain int touched from two threads; fine under the GIL for a gate.
+        self._transcriptions_pending = 0
         
         self.audio_queue = queue.Queue()
         self.audio_thread: threading.Thread = None
@@ -489,6 +503,38 @@ class JarvisWebSocketApp:
             return 1.8
         return 2.1
 
+    @staticmethod
+    def _update_speech_streak(streak: int, speech_prob: float) -> int:
+        """Silero-based start detector: confident frames count up, clear
+        non-speech counts down, in-between frames hold. A single soft syllable
+        no longer resets the count to zero."""
+        if speech_prob >= VAD_START_THRESHOLD:
+            return streak + 1
+        if speech_prob >= VAD_KEEP_THRESHOLD:
+            return streak
+        return max(0, streak - 1)
+
+    def _stream_live_audio(self, raw_audio: bytes) -> None:
+        """Send mic audio to Realtime as it is captured (semantic turn detection)."""
+        if self.session is None or self.event_loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self.session.append_audio(raw_audio), self.event_loop)
+
+    def _user_still_talking(self) -> bool:
+        """True while the user is mid-utterance or their words are still being transcribed."""
+        return self._native_voice_armed or self._transcriptions_pending > 0
+
+    async def _wait_until_user_done(self, max_wait: float = 15.0) -> None:
+        """Hold JARVIS's reply while the user keeps talking (turn-taking rule #1:
+        never talk over the user). A continuation that arrives meanwhile cancels
+        this turn via the merge in ``_dispatch_orchestrator_turn``."""
+        deadline = time.time() + max_wait
+        while self._user_still_talking() and time.time() < deadline:
+            await asyncio.sleep(0.05)
+
+    def _on_server_turn_end(self) -> None:
+        self._server_turn_ended.set()
+
     def _set_voice_status(self, state: str, message: str) -> None:
         status_key = f"{state}:{message}"
         if status_key == self._native_voice_last_status:
@@ -629,6 +675,16 @@ class JarvisWebSocketApp:
             wake_model = Model(inference_framework="onnx")
             model_names = list(wake_model.models.keys())
             print(f"🧠 [VOICE] openWakeWord models loaded: {', '.join(model_names)}", flush=True)
+
+            from openwakeword.vad import VAD
+
+            vad = VAD()
+            semantic_turns = semantic_turns_enabled()
+            print(
+                f"🧠 [VOICE] Silero VAD loaded | semantic_turns={semantic_turns} "
+                f"start={VAD_START_THRESHOLD} keep={VAD_KEEP_THRESHOLD}",
+                flush=True,
+            )
         except Exception as e:
             print(f"⚠️  [VOICE] Failed to load openWakeWord model: {e}", flush=True)
             self._set_voice_status("error", "Wake word model unavailable")
@@ -636,14 +692,10 @@ class JarvisWebSocketApp:
 
         p = None
         stream = None
-        chunk_size = 1280
-        speech_threshold_floor = 0.0035
-        speech_threshold_multiplier = 3.5
-        speech_start_threshold_floor = 0.008
-        speech_start_threshold_multiplier = 5.0
+        chunk_size = 1280  # 80 ms @ 16 kHz
         min_recording_duration = 0.65
         listen_window_seconds = 300.0  # 5 minutes follow-up window
-        speech_frames_required = 3
+        speech_frames_required = 2  # ~160 ms of confident speech
 
         try:
             p = pyaudio.PyAudio()
@@ -802,17 +854,13 @@ class JarvisWebSocketApp:
                             )
 
                     frame_energy = float(np.mean(np.abs(audio.astype(np.float32))) / 32768.0)
-                    dynamic_threshold = max(
-                        speech_threshold_floor,
-                        self._native_background_energy * speech_threshold_multiplier,
+                    # Silero only runs while it matters; wake-word mode uses openWakeWord.
+                    speech_prob = (
+                        float(vad.predict(audio, frame_size=640))
+                        if (self._native_voice_armed or allow_passive_followup)
+                        else 0.0
                     )
-                    speech_start_threshold = max(
-                        speech_start_threshold_floor,
-                        self._native_background_energy * speech_start_threshold_multiplier,
-                        dynamic_threshold * 1.5,
-                    )
-                    is_speech_frame = frame_energy >= dynamic_threshold
-                    is_start_speech_frame = frame_energy >= speech_start_threshold
+                    is_speech_frame = speech_prob >= VAD_KEEP_THRESHOLD
 
                     if not self._native_voice_armed and not allow_passive_followup:
                         if self._detect_clap_trigger(frame_energy):
@@ -872,22 +920,13 @@ class JarvisWebSocketApp:
                     if not self._native_voice_armed and allow_passive_followup:
                         self._native_pre_roll_audio.append(raw_audio)
 
-                        if is_start_speech_frame:
-                            self._native_voice_last_activity = time.time()
-                            self._native_background_energy = (
-                                self._native_background_energy * 0.99
-                            ) + (frame_energy * 0.01)
-                            self._native_speech_streak += 1
-                        elif is_speech_frame:
-                            self._native_background_energy = (
-                                self._native_background_energy * 0.995
-                            ) + (frame_energy * 0.005)
-                            self._native_speech_streak = max(0, self._native_speech_streak - 1)
-                        else:
-                            self._native_background_energy = (
-                                self._native_background_energy * 0.995
-                            ) + (frame_energy * 0.005)
-                            self._native_speech_streak = 0
+                        # Background energy is only used by the clap detector now.
+                        self._native_background_energy = (
+                            self._native_background_energy * 0.995
+                        ) + (frame_energy * 0.005)
+                        self._native_speech_streak = self._update_speech_streak(
+                            self._native_speech_streak, speech_prob
+                        )
 
                         if self._native_speech_streak >= speech_frames_required:
                             self._native_voice_armed = True
@@ -898,7 +937,18 @@ class JarvisWebSocketApp:
                             self._audio_chunk_count = len(self._recording_audio_buffer)
                             self._total_audio_sent = sum(len(chunk) for chunk in self._recording_audio_buffer)
                             self._native_pre_roll_audio.clear()
-                            print("🟡 [VOICE] Speech detected — starting native recording", flush=True)
+                            self._server_turn_ended.clear()
+                            self._live_streamed_turn = semantic_turns and self.session is not None
+                            if self._live_streamed_turn:
+                                self.session.on_turn_end = self._on_server_turn_end
+                                asyncio.run_coroutine_threadsafe(
+                                    self.session.send_event({"type": "input_audio_buffer.clear"}),
+                                    self.event_loop,
+                                )
+                                self.session._input_buffer_committed = False
+                                for chunk in self._recording_audio_buffer:
+                                    self._stream_live_audio(chunk)
+                            print(f"🟡 [VOICE] Speech detected (p={speech_prob:.2f}) — starting native recording", flush=True)
                             self._set_voice_status("connected", "Listening — speak your command")
                             if self.bridge:
                                 self.bridge.set_recording_state(True)
@@ -918,12 +968,23 @@ class JarvisWebSocketApp:
 
                     if self.bridge and self.bridge.is_recording:
                         self._on_input_audio(raw_audio)
+                        if self._live_streamed_turn:
+                            self._stream_live_audio(raw_audio)
 
                     recording_duration = time.time() - self._native_recording_started_at
-                    silence_timeout = self._native_silence_timeout(recording_duration)
+                    silence_timeout = (
+                        SEMANTIC_FALLBACK_SILENCE_SECONDS
+                        if self._live_streamed_turn
+                        else self._native_silence_timeout(recording_duration)
+                    )
                     silence_duration = time.time() - self._native_voice_last_activity
+                    server_ended = self._live_streamed_turn and self._server_turn_ended.is_set()
+                    if server_ended:
+                        print(f"🧠 [VOICE] Server semantic VAD: turn complete after {recording_duration:.1f}s", flush=True)
 
-                    if recording_duration >= min_recording_duration and silence_duration >= silence_timeout:
+                    if server_ended or (
+                        recording_duration >= min_recording_duration and silence_duration >= silence_timeout
+                    ):
                         if not self._native_recording_has_speech:
                             print("🛑 [VOICE] Silence detected without confirmed speech — discarding native buffer", flush=True)
                             if self.bridge:
@@ -1243,26 +1304,77 @@ class JarvisWebSocketApp:
         if not cleaned or not self.event_loop:
             return
         if self._orchestrator_turn_in_progress:
-            print("⚠️  [ORCH] Turn already in progress - ignoring overlapping transcript", flush=True)
+            if not self._current_turn_spoke and self._current_turn_future is not None:
+                # User kept talking before JARVIS said anything: the previous
+                # utterance was a half-sentence ("remind me" ... "call my mom").
+                # Drop the in-flight turn and rerun with both parts joined.
+                merged = f"{self._current_turn_text} {cleaned}"
+                print(f"🔗 [ORCH] Continuation before reply - merging: {merged!r}", flush=True)
+                self._pending_orchestrator_text = merged
+                self._current_turn_future.cancel()
+                return
+            # ponytail: keep only the latest utterance; it runs after the current turn.
+            print("ℹ️  [ORCH] Turn in progress - queued follow-up transcript", flush=True)
+            self._pending_orchestrator_text = cleaned
             return
 
         self._orchestrator_turn_in_progress = True
+        self._current_turn_text = cleaned
+        self._current_turn_spoke = False
         future = asyncio.run_coroutine_threadsafe(
             self._run_orchestrator_turn(cleaned), self.event_loop
         )
+        self._current_turn_future = future
 
         def _release(_future):
             self._orchestrator_turn_in_progress = False
+            self._current_turn_future = None
+            pending, self._pending_orchestrator_text = self._pending_orchestrator_text, None
+            if pending:
+                self._dispatch_orchestrator_turn(pending)
 
         future.add_done_callback(_release)
 
     async def _run_orchestrator_turn(self, text: str) -> None:
-        """Run the orchestrator on one utterance, then speak the reply."""
+        """Run the orchestrator on one utterance, speaking sentences as they stream."""
+        pending: list[str] = []
+        speaker: asyncio.Future | None = None
+        streamed = False
+
+        async def _speak_pending() -> None:
+            # Whatever accumulated while the previous chunk played goes out as
+            # one chunk, keeping gaps between sentences short.
+            await self._wait_until_user_done()
+            while pending:
+                chunk = " ".join(pending)
+                pending.clear()
+                self._current_turn_spoke = True
+                try:
+                    await self.session.speak(chunk, emit_transcript=False)
+                except Exception as e:
+                    print(f"⚠️  [ORCH] speak failed: {e}", flush=True)
+
+        def _on_sentence(sentence: str) -> None:
+            nonlocal speaker, streamed
+            if self.session is None:
+                return
+            streamed = True
+            pending.append(sentence)
+            if speaker is None or speaker.done():
+                speaker = asyncio.ensure_future(_speak_pending())
+
         reply = ""
         try:
             if self.bridge:
                 self.bridge.send_status("connected", "Thinking…")
-            reply = await self.orchestrator.handle(text, on_event=self._on_orchestrator_event)
+            reply = await self.orchestrator.handle(
+                text, on_event=self._on_orchestrator_event, on_sentence=_on_sentence
+            )
+        except asyncio.CancelledError:
+            # Superseded by a merged continuation; stop any speech we started.
+            if speaker is not None:
+                speaker.cancel()
+            raise
         except Exception as e:
             print(f"⚠️  [ORCH] Orchestrator failed: {e}", flush=True)
             reply = "Sorry, something went wrong while I was working on that."
@@ -1271,22 +1383,27 @@ class JarvisWebSocketApp:
                 self.bridge.send_status("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
 
         reply = (reply or "").strip()
-        if not reply:
-            return
-
-        # Always push the text to the UI transcript panel, even if the session
-        # isn't ready to speak yet (e.g. during startup).
-        if self.bridge:
+        # Always push the full text to the UI, even if the session isn't ready.
+        if reply and self.bridge:
             self.bridge.send_transcript("assistant", reply)
 
         if self.session is None:
-            print(f"ℹ️  [ORCH] Session not ready, reply queued for display only: {reply[:120]}")
+            if reply:
+                print(f"ℹ️  [ORCH] Session not ready, reply queued for display only: {reply[:120]}")
             return
 
-        try:
-            await self.session.speak(reply)
-        except Exception as e:
-            print(f"⚠️  [ORCH] speak failed: {e}", flush=True)
+        if streamed:
+            if speaker is not None:
+                await speaker
+            return
+
+        if reply:
+            await self._wait_until_user_done()
+            self._current_turn_spoke = True
+            try:
+                await self.session.speak(reply, emit_transcript=False)
+            except Exception as e:
+                print(f"⚠️  [ORCH] speak failed: {e}", flush=True)
 
     def _on_orchestrator_event(self, kind: str, payload: dict) -> None:
         """Surface orchestrator side-effects (mail drafts, status) to the UI."""
@@ -1392,11 +1509,19 @@ class JarvisWebSocketApp:
         return buf.getvalue()
 
     async def _commit_buffered_audio(self, buffered_chunks):
+        try:
+            await self._commit_and_transcribe(buffered_chunks)
+        finally:
+            self._transcriptions_pending = max(0, self._transcriptions_pending - 1)
+
+    async def _commit_and_transcribe(self, buffered_chunks):
         if self.session._commit_ack_event is not None:
             self.session._commit_ack_event.clear()
-        for chunk in buffered_chunks:
-            await self.session.append_audio(chunk)
-        await asyncio.sleep(0.3)
+        if not self._live_streamed_turn:
+            for chunk in buffered_chunks:
+                await self.session.append_audio(chunk)
+            await asyncio.sleep(0.3)
+        self._live_streamed_turn = False
         await self.session.commit_audio()
 
 
@@ -1432,7 +1557,8 @@ class JarvisWebSocketApp:
                 print(f"🎯 Preparing to commit... received {chunk_count} chunks, {total_sent} bytes")
                 
                 import time
-                time.sleep(0.2)
+                if not self._server_turn_ended.is_set():
+                    time.sleep(0.2)
                 
                 new_count = getattr(self, '_audio_chunk_count', 0)
                 if new_count > chunk_count:
@@ -1489,14 +1615,19 @@ class JarvisWebSocketApp:
                         flush=True,
                     )
 
+            # Fire and forget: the mic thread must keep listening while Whisper
+            # runs, or a continuation ("...to call my mom") is lost.
+            self._transcriptions_pending += 1
             future = asyncio.run_coroutine_threadsafe(
                 self._commit_buffered_audio(buffered_chunks),
                 self.event_loop
             )
-            try:
-                future.result(timeout=5)
-            except Exception as e:
-                print(f"⚠️  Error committing audio: {e}")
+
+            def _log_commit_error(f):
+                if not f.cancelled() and f.exception() is not None:
+                    print(f"⚠️  Error committing audio: {f.exception()}")
+
+            future.add_done_callback(_log_commit_error)
 
             self._total_audio_sent = 0
             self._audio_chunk_count = 0
