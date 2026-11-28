@@ -192,6 +192,8 @@ _TOOL_MODULES = (
     "app.tools.music_playback",
     "app.tools.system_control",
     "app.tools.datetime_tool",
+    "app.tools.reminders",
+    "app.tools.contacts",
 )
 
 _ACTION_MODULES = (
