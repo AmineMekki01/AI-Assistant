@@ -80,7 +80,7 @@ docker compose -f infra/compose.yaml up -d
 
 Data lives in the `jarvis-infra_qdrant-storage` volume and survives restarts. Stop with `docker compose -f infra/compose.yaml down` (add `-v` only if you want to wipe the data).
 
-Verify: `curl http://localhost:6333/collections`
+Verify: `curl http://localhost:6335/collections`
 
 ### 4. Connect MCP servers (optional)
 
