@@ -124,8 +124,12 @@ You should see:
 🌐 Starting WebSocket bridge on ws://localhost:8000
 ...
 🔌 Connected to OpenAI Realtime API
-🛠️  Tools registered: 14
+🛠️  Tools registered: 35
+⏰ Reminder loop started
+📅 Calendar alerts on (10 min before events)
 ```
+
+Output is also saved to `~/.jarvis/last_run.log`.
 
 - **WebSocket** (frontend): `ws://localhost:8000/ws`
 - **HTTP API** (settings & probes): `http://localhost:8001`
@@ -136,7 +140,7 @@ Then start the frontend in another terminal:
 cd ../jarvis-ui && npm install && npm run dev
 ```
 
-Open http://localhost:5173 and press the mic button.
+Open http://localhost:5175, then say "Hey JARVIS" (or clap).
 
 ---
 
@@ -169,81 +173,99 @@ curl -X POST http://localhost:8001/api/apple_calendar/test
 
 ## Architecture
 
+One brain, one voice. The Realtime API is used only to hear and to speak; every
+decision is made by the orchestrator.
+
 ```
-┌──────────────┐    WS     ┌────────────────┐   WS    ┌──────────────┐
-│  React UI    │ ────────▶ │ WebSocketBridge│ ──────▶ │ OpenAI       │
-│  (jarvis-ui) │ ◀──────── │  + HTTP API    │ ◀────── │ Realtime API │
-└──────────────┘           └────────────────┘         └──────┬───────┘
-                                  │                          │  tool call
-                                  │                          ▼
-                                  │                  ┌───────────────┐
-                                  │                  │ agent router  │
-                                  │                  └───────┬───────┘
-                                  │                          │
-                              settings.json              dispatch to…
-                              (~/.jarvis)
-                                                    ┌────────┼────────┐
-                                                    ▼        ▼        ▼
-                                                 workspace knowledge computer
-                                                  memory    websearch  meta
+ mic ─▶ voice_listener ──(wake word / clap, Silero VAD)──▶ audio streamed to Realtime
+                                                           │ semantic turn end
+                                                           ▼
+                                   speaker verification ─▶ Whisper transcript
+                                                           │
+                                                           ▼
+ ┌──────────────┐  WS   ┌──────────────────┐     ┌──────────────────────────┐
+ │  React UI    │◀─────▶│ main.py          │────▶│ Orchestrator (chat LLM)  │
+ │  (jarvis-ui) │       │ WebSocketBridge  │     │  tool loop, streaming    │
+ └──────────────┘       │ + HTTP API       │     └────────────┬─────────────┘
+                        └──────────────────┘                  │ REGISTRY.call
+                                 ▲                            ▼
+                    sentences    │           tools · actions · agents · MCP servers
+                    as they come │
+                        Realtime "speak" (verbatim, one voice) ─▶ speakers
 ```
 
-## Tool surface (what the model sees)
+Turn-taking: JARVIS never talks over you. A follow-up said before it starts
+answering is merged into the same request ("remind me" ... "to call my mom").
 
-| Tool | Does |
+Background loops (in `main.py`): reminders (10 s), calendar alerts (60 s),
+conversation summaries (after 10 min idle), local-memory sync (startup), MCP servers.
+
+## Tool surface (what the orchestrator can call)
+
+| Tools | Does |
 |------|------|
-| `mail_list`, `mail_search`, `mail_send` | Unified Gmail + Zimbra. `mail_send` uses preview-then-confirm. |
-| `calendar_list`, `calendar_create` | Unified Google + Apple Calendar. Same confirm pattern. |
-| `computer_play_music` | AppleScript on library; escalates to UI automation for catalog. |
-| `computer_music_control`, `computer_set_volume`, `computer_open_app`, `computer_open_url` | Pure AppleScript. |
-| `computer_do_task` | Last-resort Computer Use (gpt-5.4-mini). |
+| `mail_list`, `mail_search`, `mail_send` | Gmail + Zimbra. `mail_send` shows an editable draft card first. |
+| `calendar_list`, `calendar_create` | Google + Apple Calendar. Same preview-then-confirm. |
+| `reminder_create`, `reminder_list`, `reminder_cancel`, `reminder_snooze` | Spoken reminders and timers (`~/.jarvis/reminders.db`). |
+| `contacts_search` | macOS Contacts by name or nickname. |
+| `shortcuts_list`, `shortcuts_run` | Apple Shortcuts (HomeKit, Focus, Notes, Messages...). Needs a spoken yes. |
+| `files_search`, `files_read` | Spotlight search + read text files in your home folder (hidden files blocked). |
+| `screen_describe`, `clipboard_get`, `clipboard_set` | "What's on my screen", clipboard. |
+| `computer_play_music`, `music_library_search`, `computer_music_control`, `computer_set_volume` | Apple Music. |
+| `computer_open_app`, `computer_open_url` | Open apps and links. |
 | `knowledge_ask`, `knowledge_search`, `knowledge_list` | RAG over the Obsidian vault (Qdrant). |
-| `memory_remember`, `memory_recall` | Durable facts about the user. |
+| `memory_remember`, `memory_recall` | Durable facts. Facts said in passing are also saved automatically after each turn. |
 | `web_search` | Tavily. |
-| `get_time`, `get_date` | Trivial. |
+| `get_time`, `get_date` | Clock. |
+| `delegate_to_briefing`, `delegate_to_research`, `delegate_to_workspace` | Sub-agents for multi-step jobs. |
+| `mcp_<server>_<tool>` | Anything from `~/.jarvis/mcp.json`. Needs a spoken yes unless the tool is read-only. |
+
+Tools marked "needs a spoken yes" are enforced in code: the first call only
+returns a preview, and the call runs only if repeated in your next turn.
 
 ## Project layout
 
 ```
 jarvis_desktop/
-├── main_ws.py                  # entry point
+├── main.py                     # entry point: app wiring, turns, speech, background loops
+├── run.sh
 ├── app/
 │   ├── core/
-│   │   ├── realtime_session.py # OpenAI Realtime client + JARVIS persona
-│   │   ├── websocket_bridge.py # frontend WS + HTTP API + Obsidian sync
-│   │   ├── speaker_verification.py # speaker profile loading, caching, and verification
-│   │   ├── config.py
-│   │   └── logging.py
-│   ├── agents/
-│   │   ├── router.py           # dict dispatch by tool name
-│   │   ├── tools_schema.py     # LLM-facing tool declarations
-│   │   ├── workspace_agent.py  # unified mail + calendar fan-out
-│   │   ├── knowledge_agent.py
-│   │   ├── computer_agent.py   # AppleScript + Computer Use fallback
-│   │   ├── computer_use.py     # gpt-5.4-mini computer-use client
-│   │   ├── memory_agent.py
-│   │   ├── websearch_agent.py
-│   │   └── meta_agent.py
-│   └── tools/
-│       ├── gmail_tool.py, zimbra_tool.py
-│       ├── calendar_tool.py, apple_calendar_tool.py
-│       ├── knowledge_tool.py, memory_tool.py
-│       └── web_search.py
+│   │   ├── voice_listener.py   # mic loop: wake word, clap, Silero VAD, turn end
+│   │   ├── realtime_session.py # Realtime client (hear + speak) + JARVIS persona
+│   │   ├── websocket_bridge.py # frontend WS + HTTP API
+│   │   ├── speaker_verification.py
+│   │   ├── shell.py            # subprocess / osascript helper
+│   │   ├── music_state.py, config.py, logging.py
+│   ├── runtime/
+│   │   ├── orchestrator.py     # the reasoning core (tool loop, streaming, confirm step)
+│   │   ├── registry.py         # tool registry + @tool/@action/@agent decorators
+│   │   ├── agent_base.py       # sub-agent base class
+│   │   └── mcp_client.py       # MCP servers -> registry
+│   ├── agents/                 # briefing, startup_briefing, research, workspace
+│   ├── actions/                # mail, calendar, music_play (multi-source)
+│   ├── tools/                  # reminders, contacts, shortcuts, files, screen, memory, knowledge, ...
+│   ├── memory/                 # extractor (auto facts), retrieval, sessions (summaries)
+│   └── services/               # gmail, gcal, apple_calendar, zimbra, itunes, google_auth
+├── tests/                      # pytest; run: python -m pytest -q
 ├── requirements.txt
 └── .env.example
 ```
 
 ## macOS Permissions
 
-Grant access in **System Settings → Privacy & Security**:
+Grant access in **System Settings → Privacy & Security** to the app that runs
+`./run.sh` (Terminal, iTerm, VS Code...):
 
 | Feature | Permission |
 |---------|-----------|
+| Voice | *Microphone* |
 | Apple Calendar | *Calendars* |
-| UI automation (`computer_do_task`) | *Automation* + *Accessibility* |
-| Computer Use screenshots | *Screen Recording* |
+| Contacts lookup | *Contacts* |
+| Music, Calendar, Contacts via AppleScript | *Automation* (prompted per app) |
+| `screen_describe` | *Screen Recording* |
 
-Grant access to whichever app launches the script - Terminal, iTerm, VS Code, etc.
+macOS asks the first time each one is used; restart `./run.sh` after allowing Screen Recording.
 
 ---
 
