@@ -194,3 +194,27 @@ async def test_send_user_text_emits_user_message_and_response(monkeypatch):
     assert payloads[0]["item"]["role"] == "user"
     assert payloads[0]["item"]["content"][0]["text"] == "yes"
     assert payloads[1] == {"type": "response.create"}
+
+
+def test_turn_detection_never_lets_voice_layer_reply_or_interrupt(monkeypatch):
+    from app.core import realtime_session as rs
+
+    monkeypatch.delenv("JARVIS_SEMANTIC_TURNS", raising=False)
+    cfg = rs._turn_detection_config()
+    assert cfg == {"type": "semantic_vad", "eagerness": "low", "create_response": False, "interrupt_response": False}
+
+    monkeypatch.setenv("JARVIS_SEMANTIC_TURNS", "false")
+    assert rs._turn_detection_config()["type"] == "server_vad"
+    assert rs._turn_detection_config()["create_response"] is False
+
+
+def test_server_commit_fires_turn_end_callback():
+    from app.core import realtime_session as rs
+
+    session = rs.RealtimeSession.__new__(rs.RealtimeSession)
+    session._commit_ack_event = None
+    fired = []
+    session.on_turn_end = lambda: fired.append(True)
+    session._handle_commit_event("input_audio_buffer.committed", {"item_id": "x"})
+    assert fired == [True]
+    assert session._input_buffer_committed is True

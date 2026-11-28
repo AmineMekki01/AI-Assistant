@@ -26,6 +26,23 @@ INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 
 
+def semantic_turns_enabled() -> bool:
+    """Let OpenAI's semantic VAD decide when the user finished speaking (default on)."""
+    return os.getenv("JARVIS_SEMANTIC_TURNS", "true").lower() != "false"
+
+
+def _turn_detection_config() -> dict[str, Any]:
+    # We never want the voice layer to answer or barge in on its own: the
+    # orchestrator owns replies, and speak() responses must not be cancelled.
+    if semantic_turns_enabled():
+        # "low" waits longer on unfinished phrases ("remind me ...").
+        eagerness = os.getenv("JARVIS_TURN_EAGERNESS", "low")
+        base: dict[str, Any] = {"type": "semantic_vad", "eagerness": eagerness}
+    else:
+        base = {"type": "server_vad"}
+    return {**base, "create_response": False, "interrupt_response": False}
+
+
 def _realtime_url() -> str:
     from .config import get_settings
     model = get_settings().openai_realtime_model
@@ -389,6 +406,8 @@ class RealtimeSession:
         self.on_status = on_status
         self.on_speaking = on_speaking
         self.on_mail_draft = on_mail_draft
+        # Called when the server commits the input buffer (= user turn ended).
+        self.on_turn_end: Optional[Callable[[], None]] = None
         load_all_capabilities()
         self.tools = REGISTRY.as_openai_tool_list()
         self._reconnect_lock: Optional[asyncio.Lock] = None
@@ -512,6 +531,7 @@ class RealtimeSession:
                         "rate": 16000,
                     },
                     "transcription": input_audio_transcription,
+                    "turn_detection": _turn_detection_config(),
                 },
                 "output": {
                     "format": {
@@ -522,7 +542,6 @@ class RealtimeSession:
                     "speed": 1,
                 },
             },
-            "turn_detection": None,
             "tool_choice": "none",
             "temperature": 0.6,
         }
@@ -571,7 +590,14 @@ class RealtimeSession:
             return json.dumps(output_data, ensure_ascii=False, default=str)
         return str(output_data)
 
-    async def speak(self, text: str, *, await_completion: bool = True, timeout: float = 90.0) -> None:
+    async def speak(
+        self,
+        text: str,
+        *,
+        await_completion: bool = True,
+        timeout: float = 90.0,
+        emit_transcript: bool = True,
+    ) -> None:
         """Read finished text aloud in the single JARVIS voice.
 
         This is the ONLY way the assistant produces speech. The orchestrator
@@ -593,7 +619,7 @@ class RealtimeSession:
             self._speak_lock = asyncio.Lock()
 
         async with self._speak_lock:
-            if self.on_transcript:
+            if emit_transcript and self.on_transcript:
                 try:
                     self.on_transcript("assistant", text)
                 except Exception as e:
@@ -730,6 +756,11 @@ class RealtimeSession:
             self._input_buffer_committed = True
             if self._commit_ack_event is not None:
                 self._commit_ack_event.set()
+            if self.on_turn_end:
+                try:
+                    self.on_turn_end()
+                except Exception as e:
+                    log.debug("on_turn_end_failed", error=str(e))
             return
 
         if evt_type == "input_audio_buffer.speech_started":
