@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections import deque
 
 from . import music_state
 from .realtime_session import semantic_turns_enabled
@@ -19,6 +20,47 @@ VAD_START_THRESHOLD = float(os.getenv("JARVIS_VAD_START_THRESHOLD", "0.6"))
 VAD_KEEP_THRESHOLD = float(os.getenv("JARVIS_VAD_KEEP_THRESHOLD", "0.35"))
 # With semantic turns the server decides the end; this is only a safety net.
 SEMANTIC_FALLBACK_SILENCE_SECONDS = 3.0
+
+# Barge-in: while JARVIS talks, the mic keeps listening; speech that passes speaker
+# verification (the owner, not JARVIS's own echo, which scores ~0) interrupts it.
+BARGE_IN_ENABLED = os.getenv("JARVIS_BARGE_IN", "true").lower() != "false"
+BARGE_IN_WINDOW_FRAMES = 19  # ~1.5 s of 80 ms frames verified at once
+BARGE_IN_MIN_FRAMES = 10  # need ~0.8 s of audio before judging
+BARGE_IN_SPEECH_FRAMES = 4  # ~320 ms of confident speech first
+BARGE_IN_CHECK_EVERY = 0.3  # seconds between verifications (~17 ms each)
+
+
+def start_recording(app, initial_chunks, semantic_turns: bool) -> None:
+    """Arm a recording seeded with audio already captured (pre-roll / barge-in window)."""
+    app._native_voice_armed = True
+    app._native_voice_last_activity = time.time()
+    app._native_recording_started_at = time.time()
+    app._native_recording_has_speech = True
+    app._recording_audio_buffer = list(initial_chunks)
+    app._audio_chunk_count = len(app._recording_audio_buffer)
+    app._total_audio_sent = sum(len(chunk) for chunk in app._recording_audio_buffer)
+    app._server_turn_ended.clear()
+    app._live_streamed_turn = semantic_turns and app.session is not None
+    if app._live_streamed_turn:
+        app.session.on_turn_end = app._on_server_turn_end
+        asyncio.run_coroutine_threadsafe(
+            app.session.send_event({"type": "input_audio_buffer.clear"}),
+            app.event_loop,
+        )
+        app.session._input_buffer_committed = False
+        for chunk in app._recording_audio_buffer:
+            app._stream_live_audio(chunk)
+    app._set_voice_status("connected", "Listening — speak your command")
+    if app.bridge:
+        app.bridge.set_recording_state(True)
+
+
+def owner_is_speaking(verifier, frames) -> bool:
+    """Speaker verification on the recent window: True only for the enrolled voice."""
+    if verifier is None or len(frames) < BARGE_IN_MIN_FRAMES:
+        return False
+    result = verifier.verify_audio(b"".join(frames))
+    return bool(result.active and result.allowed)
 
 
 def is_music_playing(force_refresh: bool = False) -> bool:
@@ -58,6 +100,12 @@ def run_native_voice_loop(app) -> None:
 
         vad = VAD()
         semantic_turns = semantic_turns_enabled()
+        verifier = app._get_speaker_verifier()
+        barge_in = BARGE_IN_ENABLED and verifier is not None and verifier.profile_path.exists()
+        barge_frames: deque = deque(maxlen=BARGE_IN_WINDOW_FRAMES)
+        barge_streak = 0
+        last_barge_check = 0.0
+        print(f"✋ [VOICE] Barge-in {'on' if barge_in else 'off (needs JARVIS_BARGE_IN and an enrolled speaker profile)'}", flush=True)
         print(
             f"🧠 [VOICE] Silero VAD loaded | semantic_turns={semantic_turns} "
             f"start={VAD_START_THRESHOLD} keep={VAD_KEEP_THRESHOLD}",
@@ -114,7 +162,28 @@ def run_native_voice_loop(app) -> None:
                 time.sleep(0.05)
                 continue
 
-            if app.bridge and app.bridge.is_speaking:
+            # Already recording a barge-in: late audio from the cancelled reply must not abort it.
+            barge_recording = barge_in and app._native_voice_armed
+            if app.bridge and app.bridge.is_speaking and barge_in and not barge_recording:
+                # Keep listening while JARVIS talks: interrupt only for the owner's voice.
+                raw_audio = stream.read(chunk_size, exception_on_overflow=False)
+                barge_frames.append(raw_audio)
+                barge_prob = float(vad.predict(np.frombuffer(raw_audio, dtype=np.int16), frame_size=640))
+                barge_streak = app._update_speech_streak(barge_streak, barge_prob)
+                if (
+                    barge_streak >= BARGE_IN_SPEECH_FRAMES
+                    and time.time() - last_barge_check >= BARGE_IN_CHECK_EVERY
+                ):
+                    last_barge_check = time.time()
+                    if owner_is_speaking(verifier, barge_frames):
+                        print("✋ [VOICE] Barge-in: you spoke over JARVIS — stopping and listening", flush=True)
+                        app._barge_in()
+                        start_recording(app, list(barge_frames), semantic_turns)
+                        barge_frames.clear()
+                        barge_streak = 0
+                continue
+
+            if app.bridge and app.bridge.is_speaking and not barge_recording:
                 app._trace_native_voice_skip("JARVIS is speaking")
                 app._send_voice_debug(
                     status="muted_by_speaking",
@@ -307,29 +376,9 @@ def run_native_voice_loop(app) -> None:
                     )
 
                     if app._native_speech_streak >= speech_frames_required:
-                        app._native_voice_armed = True
-                        app._native_voice_last_activity = time.time()
-                        app._native_recording_started_at = time.time()
-                        app._native_recording_has_speech = True
-                        app._recording_audio_buffer = list(app._native_pre_roll_audio)
-                        app._audio_chunk_count = len(app._recording_audio_buffer)
-                        app._total_audio_sent = sum(len(chunk) for chunk in app._recording_audio_buffer)
+                        start_recording(app, list(app._native_pre_roll_audio), semantic_turns)
                         app._native_pre_roll_audio.clear()
-                        app._server_turn_ended.clear()
-                        app._live_streamed_turn = semantic_turns and app.session is not None
-                        if app._live_streamed_turn:
-                            app.session.on_turn_end = app._on_server_turn_end
-                            asyncio.run_coroutine_threadsafe(
-                                app.session.send_event({"type": "input_audio_buffer.clear"}),
-                                app.event_loop,
-                            )
-                            app.session._input_buffer_committed = False
-                            for chunk in app._recording_audio_buffer:
-                                app._stream_live_audio(chunk)
                         print(f"🟡 [VOICE] Speech detected (p={speech_prob:.2f}) — starting native recording", flush=True)
-                        app._set_voice_status("connected", "Listening — speak your command")
-                        if app.bridge:
-                            app.bridge.set_recording_state(True)
 
                     continue
 
