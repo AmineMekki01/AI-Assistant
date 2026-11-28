@@ -74,10 +74,13 @@ The intro sound is played locally on macOS with `afplay`, so use a file that exi
 Qdrant powers the Obsidian knowledge base and long-term memory. You can skip it - JARVIS falls back to a local JSON file for memory.
 
 ```bash
-docker run -d -p 6333:6333 qdrant/qdrant
+# from the repo root (AI-Assistant/)
+docker compose -f infra/compose.yaml up -d
 ```
 
-Verify: `curl http://localhost:6333`
+Data lives in the `jarvis-infra_qdrant-storage` volume and survives restarts. Stop with `docker compose -f infra/compose.yaml down` (add `-v` only if you want to wipe the data).
+
+Verify: `curl http://localhost:6333/collections`
 
 ---
 
