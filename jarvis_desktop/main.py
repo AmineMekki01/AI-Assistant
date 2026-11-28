@@ -1446,55 +1446,82 @@ class JarvisWebSocketApp:
             print(f"⚠️  [MAIL] Error sending confirmation: {e}")
         
     def _audio_player_thread(self):
-        """Play audio from queue with buffering for smooth playback."""
-        try:
-            import pyaudio
-            import time
-            
+        """Play queued JARVIS audio (24 kHz PCM16).
+
+        The output is reopened when a reply starts after a quiet gap, so it follows
+        the current default device (headphones plugged in, AirPods connected...).
+        PortAudio only re-reads devices after a full terminate, hence the reopen
+        (~8 ms warm). A failed write also reopens instead of killing the thread.
+        """
+        import pyaudio
+
+        reopen_after_idle = 2.0
+        min_buffer_size = 4800
+        idle_clear_seconds = 1.0
+        p = stream = None
+        device = ""
+
+        def open_output():
+            nonlocal p, stream, device
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                p.terminate()
             p = pyaudio.PyAudio()
-            
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=24000,
-                output=True,
-                frames_per_buffer=2048
-            )
-            
-            print("🔊 Audio output ready")
-            
-            audio_buffer = bytearray()
-            min_buffer_size = 4800
-            idle_clear_seconds = 1.0
-            
-            while True:
+            stream = p.open(format=pyaudio.paInt16, channels=1, rate=24000, output=True, frames_per_buffer=2048)
+            name = p.get_default_output_device_info().get("name", "?")
+            if name != device:
+                print(f"🔊 Audio output: {name}", flush=True)
+            device = name
+
+        def write(data: bytes):
+            try:
+                stream.write(data)
+            except Exception as e:
+                print(f"⚠️  Audio write failed ({e}) - reopening output", flush=True)
+                open_output()
+                stream.write(data)
+
+        try:
+            open_output()
+        except Exception as e:
+            print(f"X Audio error: {e}", flush=True)
+            return
+
+        audio_buffer = bytearray()
+        last_write = time.time()
+        while True:
+            try:
                 try:
                     audio_chunk = self.audio_queue.get(timeout=0.05)
-                    audio_buffer.extend(audio_chunk)
-                    
-                    while len(audio_buffer) >= min_buffer_size:
-                        write_size = min(len(audio_buffer), 4800)
-                        stream.write(bytes(audio_buffer[:write_size]))
-                        audio_buffer = audio_buffer[write_size:]
-                        
                 except queue.Empty:
-                    if len(audio_buffer) > 0:
-                        stream.write(bytes(audio_buffer))
+                    if audio_buffer:
+                        write(bytes(audio_buffer))
                         audio_buffer = bytearray()
+                        last_write = time.time()
                     if (
                         self.bridge
                         and self.bridge.is_speaking
-                        and len(audio_buffer) == 0
                         and (time.time() - self._jarvis_last_output_at) >= idle_clear_seconds
                     ):
                         self._on_speaking(False)
                     continue
-                    
-        except Exception as e:
-            print(f"X Audio error: {e}")
-            import traceback
-            traceback.print_exc()
 
+                if not audio_buffer and time.time() - last_write >= reopen_after_idle:
+                    open_output()  # new reply: pick up the current default device
+                audio_buffer.extend(audio_chunk)
+                while len(audio_buffer) >= min_buffer_size:
+                    write(bytes(audio_buffer[:min_buffer_size]))
+                    audio_buffer = audio_buffer[min_buffer_size:]
+                    last_write = time.time()
+            except Exception as e:
+                print(f"X Audio error: {e}", flush=True)
+                audio_buffer = bytearray()
+                time.sleep(0.5)  # e.g. no output device at all; retry on the next reply
+                last_write = 0.0
 
 def main():
     """Main entry point."""
