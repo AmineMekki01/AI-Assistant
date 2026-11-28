@@ -1140,6 +1140,9 @@ class JarvisWebSocketApp:
             asyncio.create_task(self._reminder_loop())
             asyncio.create_task(self._calendar_alert_loop())
 
+            from app.runtime.mcp_client import run_mcp_servers
+            asyncio.create_task(run_mcp_servers())
+
             while True:
                 await asyncio.sleep(1)
                 

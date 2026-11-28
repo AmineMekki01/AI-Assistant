@@ -82,6 +82,31 @@ Data lives in the `jarvis-infra_qdrant-storage` volume and survives restarts. St
 
 Verify: `curl http://localhost:6333/collections`
 
+### 4. Connect MCP servers (optional)
+
+Any [MCP server](https://github.com/modelcontextprotocol/servers) (Notion, GitHub, Slack, Home Assistant, filesystem, ...) can be plugged in without code. Create `~/.jarvis/mcp.json` using the same `mcpServers` format as the servers' own docs:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/Documents"]
+    },
+    "remote": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer YOUR_TOKEN" },
+      "tools": ["search", "get_page"]
+    }
+  }
+}
+```
+
+- `tools` (optional) keeps only the listed tools; use it for servers with dozens of tools.
+- `"disabled": true` turns a server off without deleting it.
+- Tools appear as `mcp_<server>_<tool>`. JARVIS asks before anything that creates, sends, edits or deletes.
+- Restart `./run.sh`; you should see `🔌 MCP: 1/1 server(s) connected, N tool(s)`. A server that fails to start is logged and skipped.
+
 ---
 
 ## Run
