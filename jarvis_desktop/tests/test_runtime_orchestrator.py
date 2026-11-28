@@ -84,3 +84,48 @@ def test_model_escalates_after_two_tool_rounds(monkeypatch):
     assert [o._model_for(i) for i in range(4)] == ["small", "small", "big", "big"]
     monkeypatch.delenv("OPENAI_ORCHESTRATOR_MODEL_STRONG")
     assert o._model_for(5) == "small"
+
+
+@pytest.mark.asyncio
+async def test_requires_confirm_tool_runs_only_after_user_answers(monkeypatch):
+    from app.runtime.registry import RegistryEntry, ToolRegistry
+
+    ran = []
+
+    async def lights_off(room: str = "") -> str:
+        ran.append(room)
+        return "done"
+
+    reg = ToolRegistry()
+    reg.register(RegistryEntry(name="lights_off", description="", parameters={"type": "object", "properties": {}},
+                               handler=lights_off, kind="tool", requires_confirm=True))
+    monkeypatch.setattr(orch_mod, "REGISTRY", reg)
+
+    def call(args='{"room": "kitchen"}'):
+        return [_chunk(tool_calls=[_tc(0, id="c", name="lights_off", arguments=args)])]
+
+    seen = []
+    o = Orchestrator(tools=[])
+    o._client = _client([
+        call(), call(), [_chunk("Shall I?")],  # turn 1: model tries to self-confirm -> both previews
+        call(), [_chunk("Done.")],             # turn 2: user said yes -> runs
+        call(), [_chunk("Shall I?")],          # turn 3: new request -> preview again
+    ], seen)
+
+    await o.handle("turn off the kitchen lights")
+    assert ran == []
+    await o.handle("yes")
+    assert ran == ["kitchen"]
+    await o.handle("again please")
+    assert ran == ["kitchen"]  # needs a fresh yes
+
+
+@pytest.mark.asyncio
+async def test_stale_preview_does_not_count(monkeypatch):
+    o = Orchestrator(tools=[])
+    o._turn = 1
+    assert o._confirmed("t", {"a": 1}) is False
+    o._turn = 4  # user talked about other things since
+    assert o._confirmed("t", {"a": 1}) is False
+    o._turn = 5
+    assert o._confirmed("t", {"a": 1}) is True

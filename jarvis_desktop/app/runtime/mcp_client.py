@@ -77,6 +77,8 @@ def register_session_tools(server: str, session: Any, tools: List[Any]) -> List[
         async def handler(_tool=t.name, **kwargs):
             return _result_text(await session.call_tool(_tool, kwargs))
 
+        annotations = getattr(t, "annotations", None)
+        read_only = bool(annotations and getattr(annotations, "read_only_hint", False))
         REGISTRY.register(RegistryEntry(
             name=name,
             description=f"[{server}] {t.description or t.name}",
@@ -84,6 +86,7 @@ def register_session_tools(server: str, session: Any, tools: List[Any]) -> List[
             handler=handler,
             kind="mcp",
             module=f"mcp:{server}",
+            requires_confirm=not read_only,  # external side effects need a spoken yes
         ))
         names.append(name)
     return names
