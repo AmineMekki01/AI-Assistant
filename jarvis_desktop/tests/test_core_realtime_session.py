@@ -9,42 +9,6 @@ from app.core import config as config_module
 from app.core import realtime_session as rs
 
 
-class FakeResponse:
-    def __init__(self, content: bytes):
-        self.content = content
-
-    def raise_for_status(self):
-        return None
-
-
-class FakeAsyncClient:
-    last_instance = None
-
-    def __init__(self, *args, **kwargs):
-        self.calls = []
-        self._response = FakeResponse(b"fake-mp3-bytes")
-        FakeAsyncClient.last_instance = self
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def post(self, url, headers=None, json=None):
-        self.calls.append({"url": url, "headers": headers, "json": json})
-        return self._response
-
-
-class FakeProcess:
-    def __init__(self):
-        self.wait_called = False
-
-    async def wait(self):
-        self.wait_called = True
-        return 0
-
-
 class FakeSessionSocket:
     def __init__(self):
         self.sent = []
@@ -57,52 +21,35 @@ class FakeSessionSocket:
 async def test_build_session_config_uses_configured_voice(monkeypatch):
     monkeypatch.setattr(rs, "load_all_capabilities", lambda: None)
     monkeypatch.setattr(config_module, "get_settings", lambda: SimpleNamespace(
+        openai_realtime_model="gpt-realtime-mini",
         openai_realtime_voice="ash",
         personal_info={"name": "Amine"},
     ))
 
     session = rs.RealtimeSession()
     payload = session._build_session_config([])
+    cfg = payload["session"]
 
     assert payload["type"] == "session.update"
-    assert payload["session"]["voice"] == "ash"
-    assert "delegate_to_briefing" in payload["session"]["instructions"]
-    assert "latest information" in payload["session"]["instructions"]
-    assert "ask a clarifying question instead of delegating" in payload["session"]["instructions"]
+    assert cfg["model"] == "gpt-realtime-mini"
+    assert cfg["audio"]["output"]["voice"] == "ash"
+    assert cfg["tool_choice"] == "none"  # voice layer only speaks; the orchestrator thinks
+    assert cfg["audio"]["input"]["turn_detection"]["create_response"] is False
+    assert "Amine" in cfg["audio"]["input"]["transcription"]["prompt"]
 
 
 @pytest.mark.asyncio
-async def test_speak_direct_text_uses_openai_tts_voice(monkeypatch):
-    monkeypatch.setattr(rs.sys, "platform", "darwin")
+async def test_speak_direct_text_is_an_alias_for_speak(monkeypatch):
     monkeypatch.setattr(rs, "load_all_capabilities", lambda: None)
-    monkeypatch.setattr(config_module, "get_settings", lambda: SimpleNamespace(
-        openai_api_key="test-key",
-        openai_realtime_voice="ash",
-    ))
-    monkeypatch.setattr(rs.httpx, "AsyncClient", FakeAsyncClient)
-    monkeypatch.setattr(rs.shutil, "which", lambda name: "/usr/bin/afplay" if name == "afplay" else None)
+    session = rs.RealtimeSession()
+    spoken = []
 
-    fake_process = FakeProcess()
+    async def fake_speak(text, **kwargs):
+        spoken.append(text)
 
-    async def fake_create_subprocess_exec(*args, **kwargs):
-        return fake_process
-
-    monkeypatch.setattr(rs.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    transcript = []
-    speaking = []
-    session = rs.RealtimeSession(
-        on_transcript=lambda role, text: transcript.append((role, text)),
-        on_speaking=lambda flag: speaking.append(flag),
-    )
-
+    monkeypatch.setattr(session, "speak", fake_speak)
     await session._speak_direct_text("Here is the briefing")
-
-    assert transcript == [("assistant", "Here is the briefing")]
-    assert speaking[0] is True
-    assert speaking[-1] is False
-    assert fake_process.wait_called is True
-    assert FakeAsyncClient.last_instance.calls[0]["json"]["voice"] == "ash"
+    assert spoken == ["Here is the briefing"]
 
 
 @pytest.mark.asyncio
@@ -143,7 +90,7 @@ async def test_delegate_to_briefing_uses_normal_realtime_pipeline(monkeypatch):
             "output": "It’s a quiet day with no events.",
         },
     }
-    assert payloads[1] == {"type": "response.create"}
+    assert payloads[1] == session._build_response_create_event()
 
 
 @pytest.mark.asyncio
@@ -159,7 +106,7 @@ async def test_send_user_text_emits_user_message_and_response(monkeypatch):
     assert payloads[0]["type"] == "conversation.item.create"
     assert payloads[0]["item"]["role"] == "user"
     assert payloads[0]["item"]["content"][0]["text"] == "yes"
-    assert payloads[1] == {"type": "response.create"}
+    assert payloads[1] == session._build_response_create_event()
 
 
 def test_turn_detection_never_lets_voice_layer_reply_or_interrupt(monkeypatch):
