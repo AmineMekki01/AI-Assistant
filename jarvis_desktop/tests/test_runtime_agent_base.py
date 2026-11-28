@@ -171,14 +171,17 @@ async def test_agent_run_executes_multiple_tool_calls_in_parallel(monkeypatch):
     )
     monkeypatch.setattr(agent_base, "REGISTRY", registry)
     client = ParallelFakeClient()
-    monkeypatch.setattr(DummyAgent, "_get_client", lambda self: client)
+    class TwoToolAgent(DummyAgent):
+        tools = ["sample_tool_a", "sample_tool_b"]  # agents may only call allowed tools
+
+    monkeypatch.setattr(TwoToolAgent, "_get_client", lambda self: client)
 
     async def fake_prime_memory(self, task):
         return task
 
-    monkeypatch.setattr(DummyAgent, "_maybe_prime_memory", fake_prime_memory)
+    monkeypatch.setattr(TwoToolAgent, "_maybe_prime_memory", fake_prime_memory)
 
-    agent = DummyAgent()
+    agent = TwoToolAgent()
     result = await asyncio.wait_for(agent.run("do something else"), timeout=1)
 
     assert result == "Final answer"
