@@ -976,3 +976,34 @@ async def test_reply_is_held_while_user_keeps_talking_then_merged(monkeypatch):
 
     assert handled == ["remind me", "remind me to call my mom"]
     assert spoken == ["Reminder set to call your mom."]
+
+
+def test_owner_is_speaking_needs_enough_audio_and_the_enrolled_voice():
+    from app.core import voice_listener as vl
+
+    frames = [b"\x00\x00" * 1280] * vl.BARGE_IN_MIN_FRAMES
+    owner = SimpleNamespace(verify_audio=lambda audio: SimpleNamespace(active=True, allowed=True))
+    echo = SimpleNamespace(verify_audio=lambda audio: SimpleNamespace(active=True, allowed=False))
+    assert vl.owner_is_speaking(owner, frames) is True
+    assert vl.owner_is_speaking(echo, frames) is False  # JARVIS's own voice scores ~0
+    assert vl.owner_is_speaking(owner, frames[:3]) is False  # too little audio to judge
+    assert vl.owner_is_speaking(None, frames) is False
+
+
+def test_barge_in_stops_voice_and_cancels_reply():
+    main = importlib.import_module("main")
+
+    app = main.JarvisWebSocketApp()
+    speaking = []
+    app.bridge = SimpleNamespace(set_speaking_state=lambda flag: speaking.append(flag), is_speaking=True)
+    app.audio_queue.put(b"queued reply audio")
+    cancelled = []
+    app._current_turn_future = SimpleNamespace(cancel=lambda: cancelled.append(True))
+    app._jarvis_last_output_at = 123.0
+
+    app._barge_in()
+
+    assert app.audio_queue.empty()
+    assert cancelled == [True]
+    assert speaking[-1] is False
+    assert app._jarvis_last_output_at == 0.0 and app._native_mic_resume_at == 0.0

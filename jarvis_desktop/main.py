@@ -527,6 +527,19 @@ class JarvisWebSocketApp:
         while self._user_still_talking() and time.time() < deadline:
             await asyncio.sleep(0.05)
 
+    def _barge_in(self) -> None:
+        """The owner spoke over JARVIS: stop the voice now and drop the rest of the reply."""
+        self._clear_audio_queue()
+        if self.session is not None and self.event_loop is not None:
+            asyncio.run_coroutine_threadsafe(self.session.interrupt_active_response(), self.event_loop)
+        future = self._current_turn_future
+        if future is not None:
+            future.cancel()  # stops the remaining sentences of this reply
+        self._on_speaking(False)
+        # No post-speech grace periods: the user is already talking.
+        self._jarvis_last_output_at = 0.0
+        self._native_mic_resume_at = 0.0
+
     def _on_server_turn_end(self) -> None:
         self._server_turn_ended.set()
 
@@ -1094,7 +1107,11 @@ class JarvisWebSocketApp:
 
         if streamed:
             if speaker is not None:
-                await speaker
+                try:
+                    await speaker
+                except asyncio.CancelledError:  # barge-in while speaking
+                    speaker.cancel()
+                    raise
             return
 
         if reply:
