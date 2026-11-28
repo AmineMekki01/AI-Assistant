@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..runtime import tool
-from .system_control import _run_subprocess
+from ..core.shell import run_subprocess as _run_subprocess
 
 MAX_READ_BYTES = 20_000
 

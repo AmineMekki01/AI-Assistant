@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..runtime import tool
-from .system_control import _run_subprocess
+from ..core.shell import run_subprocess as _run_subprocess
 
 # The query is passed as argv, never interpolated into the script.
 _SCRIPT = """
