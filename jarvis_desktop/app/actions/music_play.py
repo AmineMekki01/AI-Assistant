@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess
 import time
 from typing import Optional
 
 from ..core.logging import StructuredLog
 from ..core import music_state
 from ..runtime import action
+from ..core.shell import run_osascript as _run_osascript
 from ..services import itunes as itunes_svc
 from ..tools import music_library as lib
 
@@ -30,14 +30,6 @@ _PLAYER_STATE_SCRIPT: str = (
     'end tell'
 )
 
-
-async def _run_osascript(script: str, timeout: float = 10.0) -> subprocess.CompletedProcess:
-    return await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: subprocess.run(
-            ["osascript", "-e", script], capture_output=True, text=True, timeout=timeout,
-        ),
-    )
 
 async def _play_from_library(query: str) -> Optional[str]:
     """Fuzzy-match the cache and play by database ID. ``None`` if nothing clears

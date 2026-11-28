@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List
 
 from ..runtime import tool
-from .system_control import _run_subprocess
+from ..core.shell import run_subprocess as _run_subprocess
 
 
 async def _names() -> List[str]:

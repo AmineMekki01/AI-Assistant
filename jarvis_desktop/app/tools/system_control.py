@@ -5,25 +5,9 @@ All three wrap ``osascript`` / ``open``. No vision, no UI automation.
 
 from __future__ import annotations
 
-import asyncio
-import subprocess
-from typing import List
 
 from ..runtime import tool
-
-
-async def _run_subprocess(args: List[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
-    return await asyncio.wait_for(
-        asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: subprocess.run(args, capture_output=True, text=True, timeout=timeout),
-        ),
-        timeout=timeout + 1.0,
-    )
-
-
-async def _run_osascript(script: str, timeout: float = 10.0) -> subprocess.CompletedProcess:
-    return await _run_subprocess(["osascript", "-e", script], timeout=timeout)
+from ..core.shell import run_subprocess as _run_subprocess, run_osascript as _run_osascript
 
 
 @tool(

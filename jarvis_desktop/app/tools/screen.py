@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from ..runtime import tool
-from .system_control import _run_subprocess
+from ..core.shell import run_subprocess as _run_subprocess
 
 MAX_CLIPBOARD_CHARS = 8000
 MAX_IMAGE_SIDE = 1600  # downscale before upload: faster and cheaper, text stays readable
