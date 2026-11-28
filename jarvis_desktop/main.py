@@ -1141,6 +1141,7 @@ class JarvisWebSocketApp:
             asyncio.create_task(self._reminder_loop())
             asyncio.create_task(self._calendar_alert_loop())
             asyncio.create_task(self._session_summary_loop())
+            asyncio.create_task(self._sync_local_memories())
 
             from app.runtime.mcp_client import run_mcp_servers
             asyncio.create_task(run_mcp_servers())
@@ -1208,6 +1209,13 @@ class JarvisWebSocketApp:
                 self._session_turns = []
                 # ponytail: turns from the last <10 min are lost on quit; flush on shutdown if that matters.
                 await sessions.summarize_and_save(turns)
+
+    async def _sync_local_memories(self) -> None:
+        from app.tools.memory import sync_local_memories
+
+        moved = await sync_local_memories()
+        if moved:
+            print(f"🧠 Moved {moved} locally saved memories into Qdrant", flush=True)
 
     async def _announce(self, text: str) -> None:
         """Proactively say something (reminders, alerts) without talking over the user."""

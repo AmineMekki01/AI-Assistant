@@ -347,7 +347,7 @@ async def test_main_app_session_wiring_and_shutdown(monkeypatch):
     assert created_sessions[0].configure_called is True
     assert bridge.status_calls[0] == ("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
     assert bridge.status_calls[-1] == ("error", "stop loop")
-    assert [c.__name__ for c in scheduled_tasks] == ["fake_ensure_loaded", "_reminder_loop", "_calendar_alert_loop", "_session_summary_loop", "run_mcp_servers"]
+    assert [c.__name__ for c in scheduled_tasks] == ["fake_ensure_loaded", "_reminder_loop", "_calendar_alert_loop", "_session_summary_loop", "_sync_local_memories", "run_mcp_servers"]
 
     future_calls = []
 

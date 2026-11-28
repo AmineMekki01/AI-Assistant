@@ -111,17 +111,17 @@ def _fetch_memory_primer(limit: int = 8) -> str:
     Uses sync ``httpx`` so it's safe to call from within an async ``configure()``
     path. Falls back to the local JSON file if Qdrant is down.
     """
-    import os as _os
-    qdrant_url = _os.getenv("QDRANT_URL", "http://localhost:6333")
-    collection = _os.getenv("QDRANT_MEMORY_COLLECTION", "long_term_memory")
-    user_id = _os.getenv("JARVIS_USER_ID", "user")
+    from ..memory.retrieval import MEMORY_COLLECTION as collection, _qdrant_url, _user_id
+
+    qdrant_url, user_id = _qdrant_url(), _user_id()
     try:
         import httpx as _httpx
         with _httpx.Client(timeout=4.0) as http:
             resp = http.post(
                 f"{qdrant_url}/collections/{collection}/points/scroll",
                 json={
-                    "limit": max(1, min(int(limit), 50)),
+                    # scroll order is by id, not time: fetch a batch, newest `limit` kept below
+                    "limit": 500,
                     "with_payload": True,
                     "with_vector": False,
                     "filter": {"must": [{"key": "user_id", "match": {"value": user_id}}]},

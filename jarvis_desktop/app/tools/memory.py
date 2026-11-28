@@ -8,47 +8,24 @@ works locally without a running vector DB.
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import List
 
 import httpx
-from openai import OpenAI
 
 from ..runtime import tool
-from ..memory.retrieval import smart_recall, format_memories_for_context
-
-
-MEMORY_COLLECTION = os.getenv("QDRANT_MEMORY_COLLECTION", "long_term_memory")
-EMBED_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-EMBED_DIM = 1536
+from ..memory.retrieval import (  # shared Qdrant/embedding helpers live in retrieval
+    EMBED_DIM,
+    MEMORY_COLLECTION,
+    _embed,
+    _qdrant_url,
+    _user_id,
+    smart_recall,
+)
 
 ALLOWED_CATEGORIES = {"identity", "preference", "relationship", "goal", "schedule", "other"}
-
-
-_client: OpenAI | None = None
-
-
-def _get_client() -> OpenAI:
-    global _client
-    if _client is None:
-        _client = OpenAI()
-    return _client
-
-
-def _qdrant_url() -> str:
-    return os.getenv("QDRANT_URL", "http://localhost:6333")
-
-
-def _user_id() -> str:
-    return os.getenv("JARVIS_USER_ID", "user")
-
-
-def _embed(text: str) -> List[float]:
-    resp = _get_client().embeddings.create(model=EMBED_MODEL, input=text)
-    return resp.data[0].embedding
 
 
 async def _ensure_collection(http: httpx.AsyncClient) -> None:
@@ -66,7 +43,8 @@ async def _ensure_collection(http: httpx.AsyncClient) -> None:
 
 
 def _point_id(content: str) -> str:
-    seed = f"{_user_id()}|{content}|{datetime.now().astimezone().isoformat()}"
+    """Same fact -> same id, so re-saving it overwrites instead of duplicating."""
+    seed = f"{_user_id()}|{content.strip().lower()}"
     return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
 
 
@@ -210,3 +188,26 @@ async def memory_recall(query: str, top_k: int = 5) -> str:
         if matches:
             return "Local memories:\n" + "\n".join(f"- {m}" for m in matches[:5])
         return f"Could not retrieve memories: {e}"
+
+
+async def sync_local_memories() -> int:
+    """Move facts saved to ~/.jarvis/memories.json (Qdrant was down) into Qdrant.
+
+    Safe to repeat: the same fact maps to the same point id. Facts that still
+    can't reach Qdrant stay in the file. Returns how many were moved.
+    """
+    path = _local_path()
+    if not path.exists():
+        return 0
+    try:
+        pending = json.loads(path.read_text()) or []
+    except Exception:
+        return 0
+    if not pending:
+        return 0
+    path.write_text("[]")  # memory_remember re-appends anything that fails again
+    moved = 0
+    for m in pending:
+        result = await memory_remember(m.get("content", ""), m.get("category", "other"))
+        moved += result.startswith("✓ Remembered")
+    return moved
