@@ -100,6 +100,7 @@ class JarvisWebSocketApp:
         self._current_turn_spoke = False
         # ponytail: plain int touched from two threads; fine under the GIL for a gate.
         self._transcriptions_pending = 0
+        self._session_turns: list = []  # (datetime, user, assistant) not yet summarised
         
         self.audio_queue = queue.Queue()
         self.audio_thread: threading.Thread = None
@@ -1139,6 +1140,7 @@ class JarvisWebSocketApp:
 
             asyncio.create_task(self._reminder_loop())
             asyncio.create_task(self._calendar_alert_loop())
+            asyncio.create_task(self._session_summary_loop())
 
             from app.runtime.mcp_client import run_mcp_servers
             asyncio.create_task(run_mcp_servers())
@@ -1192,6 +1194,20 @@ class JarvisWebSocketApp:
             except Exception as e:
                 print(f"⚠️  Calendar alert error: {e}", flush=True)
             await asyncio.sleep(interval)
+
+    async def _session_summary_loop(self, interval: float = 60.0) -> None:
+        """Summarise a conversation once it has been quiet for IDLE_SECONDS."""
+        from datetime import datetime
+
+        from app.memory import sessions
+
+        while True:
+            await asyncio.sleep(interval)
+            turns = self._session_turns
+            if turns and (datetime.now().astimezone() - turns[-1][0]).total_seconds() >= sessions.IDLE_SECONDS:
+                self._session_turns = []
+                # ponytail: turns from the last <10 min are lost on quit; flush on shutdown if that matters.
+                await sessions.summarize_and_save(turns)
 
     async def _announce(self, text: str) -> None:
         """Proactively say something (reminders, alerts) without talking over the user."""
@@ -1427,8 +1443,13 @@ class JarvisWebSocketApp:
         try:
             if self.bridge:
                 self.bridge.send_status("connected", "Thinking…")
+            from app.memory.sessions import recent_summaries
+
             reply = await self.orchestrator.handle(
-                text, on_event=self._on_orchestrator_event, on_sentence=_on_sentence
+                text,
+                context=recent_summaries(),
+                on_event=self._on_orchestrator_event,
+                on_sentence=_on_sentence,
             )
         except asyncio.CancelledError:
             # Superseded by a merged continuation; stop any speech we started.
@@ -1443,6 +1464,9 @@ class JarvisWebSocketApp:
                 self.bridge.send_status("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
 
         reply = (reply or "").strip()
+        if reply:
+            from datetime import datetime
+            self._session_turns.append((datetime.now().astimezone(), text, reply))
         if os.getenv("MEMORY_AUTO_EXTRACT", "true").lower() == "true":
             from app.memory import remember_new_facts
             asyncio.ensure_future(remember_new_facts(text, reply))  # off the reply path
