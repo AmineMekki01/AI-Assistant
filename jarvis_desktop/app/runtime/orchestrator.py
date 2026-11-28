@@ -50,6 +50,9 @@ class Orchestrator:
         self._history: List[Dict[str, Any]] = []
         self._system_prompt: Optional[str] = None
         self._lock = asyncio.Lock()
+        self._turn = 0
+        # (tool, canonical args) -> turn number when its preview was shown
+        self._pending_confirms: Dict[str, int] = {}
 
     # ------------------------------------------------------------------ public
 
@@ -76,6 +79,7 @@ class Orchestrator:
             return ""
 
         async with self._lock:
+            self._turn += 1
             try:
                 client = self._get_client()
             except Exception as e:
@@ -235,6 +239,14 @@ class Orchestrator:
         except json.JSONDecodeError:
             args = {}
 
+        entry = REGISTRY._entries.get(tool_name)
+        if entry is not None and entry.requires_confirm and not self._confirmed(tool_name, args):
+            return tc, (
+                f"NOT RUN YET - needs the user's confirmation. Tell the user in one sentence what "
+                f"{tool_name} will do with {json.dumps(args, ensure_ascii=False)} and ask for a yes. "
+                "If they agree, call it again with exactly the same arguments."
+            )
+
         result = await REGISTRY.call(tool_name, args)
         if result.get("ok"):
             payload = result.get("result")
@@ -254,6 +266,19 @@ class Orchestrator:
             output = output[: self.max_tool_output_chars] + "…(truncated)"
 
         return tc, output
+
+    def _confirmed(self, tool_name: str, args: Dict[str, Any]) -> bool:
+        """True if this exact call was previewed in the PREVIOUS turn, i.e. the user has
+        answered the preview. A repeat in the same turn (the model 'confirming' itself) or a
+        stale preview from long ago is refused and previewed again.
+        ponytail: args must match exactly; if the model rephrases them it simply asks again."""
+        key = f"{tool_name}|{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+        previewed_at = self._pending_confirms.get(key)
+        if previewed_at is not None and previewed_at == self._turn - 1:
+            del self._pending_confirms[key]
+            return True
+        self._pending_confirms[key] = self._turn
+        return False
 
     def _emit_side_effects(
         self,

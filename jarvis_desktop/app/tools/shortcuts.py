@@ -35,9 +35,10 @@ async def shortcuts_list() -> str:
         "Run one of the user's Apple Shortcuts by exact name, optionally with text input, and "
         "return its output. This is how JARVIS controls the home (HomeKit), Focus modes, Notes, "
         "Messages and anything else the user automated. Names can be in any language. "
-        "Before running a shortcut that sends a message, buys, posts or deletes something, "
-        "say what it will do and get a yes from the user."
+        "The first call only returns a preview: tell the user what will run, and call again "
+        "with the same arguments after they say yes."
     ),
+    requires_confirm=True,
     parameters={
         "type": "object",
         "properties": {

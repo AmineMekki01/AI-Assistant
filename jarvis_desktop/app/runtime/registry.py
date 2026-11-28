@@ -29,6 +29,8 @@ class RegistryEntry:
     handler: Handler
     kind: str  # "tool" | "action" | "agent"
     module: str = ""
+    # Orchestrator runs it only when the same call is repeated after the user spoke again.
+    requires_confirm: bool = False
 
     def as_openai_schema(self) -> Dict[str, Any]:
         """Shape expected by the Realtime API's ``session.tools``."""
@@ -154,6 +156,7 @@ def _decorator(kind: str):
         name: str,
         description: str,
         parameters: Optional[Dict[str, Any]] = None,
+        requires_confirm: bool = False,
     ):
         if parameters is None:
             parameters = {
@@ -170,6 +173,7 @@ def _decorator(kind: str):
                 handler=handler,
                 kind=kind,
                 module=getattr(handler, "__module__", "<anonymous>"),
+                requires_confirm=requires_confirm,
             )
             REGISTRY.register(entry)
             handler._registry_entry = entry
