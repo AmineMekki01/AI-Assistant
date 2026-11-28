@@ -314,10 +314,10 @@ for detail.
     other tool for that service. Reading is fine; before anything that
     creates, sends, edits or deletes, say what you will do and get a yes.
   • Memory (hybrid):
-    - STORING: When the user states a DURABLE fact about themselves
-      (preference, relationship, goal, schedule, identity), acknowledge it and
-      silently call `memory_remember` with the appropriate category. Do NOT
-      remember transient or one-off info (today's weather, a single task).
+    - STORING: Facts the user mentions in passing are saved automatically
+      after each turn - do not call `memory_remember` for those. Call it only
+      when the user explicitly asks ("remember that ...", "don't forget my
+      ..."), then confirm briefly.
     - RECALLING: When the user asks anything self-referential - "what do you
       know about me", "who am I", "tell me about myself", "what are my
       preferences", "remind me who X is" - ALWAYS call `memory_recall` FIRST
@@ -802,8 +802,6 @@ class RealtimeSession:
         log.info("🎤 USER_SAID", text=transcript)
         if self.on_transcript:
             self.on_transcript("user", transcript)
-        if os.getenv("MEMORY_AUTO_EXTRACT", "true").lower() == "true":
-            asyncio.create_task(self._extract_and_maybe_store_memory(transcript))
 
     def _cancel_auto_response_if_pending(self) -> None:
         if self._auto_response_pending:
@@ -980,47 +978,6 @@ class RealtimeSession:
         await self.send_event(self._build_response_create_event())
 
         log.info("tool_result", name=name, result=output[:200])
-
-    async def _extract_and_maybe_store_memory(self, transcript: str) -> None:
-        """Extract durable facts from user utterance and optionally store them.
-
-        Runs asynchronously so it doesn't block the voice response.
-        High-confidence extractions are stored silently.
-        Medium-confidence extractions are queued for confirmation.
-        """
-        try:
-            from ..memory.extractor import extract_memory_candidates
-            from ..tools.memory import memory_remember
-
-            candidates = await extract_memory_candidates(transcript, use_llm=False)
-
-            if not candidates:
-                return
-
-            high_confidence_threshold = float(os.getenv("MEMORY_EXTRACT_THRESHOLD", "0.85"))
-            auto_confirm_threshold = float(os.getenv("MEMORY_AUTO_CONFIRM_THRESHOLD", "0.92"))
-
-            for candidate in candidates:
-                if candidate.confidence >= auto_confirm_threshold:
-                    result = await memory_remember(candidate.content, candidate.category)
-                    log.info(
-                        "memory.auto_stored",
-                        category=candidate.category,
-                        content_preview=candidate.content[:50],
-                        confidence=candidate.confidence,
-                    )
-                elif candidate.confidence >= high_confidence_threshold:
-                    log.info(
-                        "memory.candidate_queued",
-                        category=candidate.category,
-                        content_preview=candidate.content[:50],
-                        confidence=candidate.confidence,
-                        source=candidate.source,
-                    )
-
-
-        except Exception as e:
-            log.debug("memory.extraction_failed", error=str(e), transcript_preview=transcript[:50])
 
     def _ws_alive(self) -> bool:
         return bool(self.ws) and self.ws.close_code is None

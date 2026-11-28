@@ -1443,6 +1443,9 @@ class JarvisWebSocketApp:
                 self.bridge.send_status("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
 
         reply = (reply or "").strip()
+        if os.getenv("MEMORY_AUTO_EXTRACT", "true").lower() == "true":
+            from app.memory import remember_new_facts
+            asyncio.ensure_future(remember_new_facts(text, reply))  # off the reply path
         # Always push the full text to the UI, even if the session isn't ready.
         if reply and self.bridge:
             self.bridge.send_transcript("assistant", reply)

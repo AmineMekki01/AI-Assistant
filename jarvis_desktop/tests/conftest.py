@@ -14,3 +14,9 @@ if str(ROOT) not in sys.path:
 def temp_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def no_background_memory_extraction(monkeypatch):
+    """Turn tests must not fire real post-turn memory extraction calls."""
+    monkeypatch.setenv("MEMORY_AUTO_EXTRACT", "false")
