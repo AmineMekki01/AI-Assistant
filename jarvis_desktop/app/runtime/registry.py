@@ -195,6 +195,8 @@ _TOOL_MODULES = (
     "app.tools.reminders",
     "app.tools.contacts",
     "app.tools.shortcuts",
+    "app.tools.files",
+    "app.tools.screen",
 )
 
 _ACTION_MODULES = (

@@ -305,6 +305,11 @@ for detail.
     break"), call `shortcuts_list`, pick the shortcut whose name fits (names
     may be French), then `shortcuts_run`. If none fits, say so and suggest the
     user creates one in the Shortcuts app.
+  • Files: "find my invoice from March" -> `files_search`, then `files_read`
+    to answer from the content. Read paths aloud only if asked.
+  • Screen & clipboard: "what's on my screen", "what does this error say" ->
+    `screen_describe` with the user's question. "what did I copy" ->
+    `clipboard_get`; "copy that for me" -> `clipboard_set`.
   • External services (tools named `mcp_<service>_...`): use them like any
     other tool for that service. Reading is fine; before anything that
     creates, sends, edits or deletes, say what you will do and get a yes.
