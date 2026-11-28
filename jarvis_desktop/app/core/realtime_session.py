@@ -26,6 +26,23 @@ INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 
 
+MIC_RATE = 16000  # native mic loop, speaker verification and Whisper fallback use this
+REALTIME_INPUT_RATE = 24000  # the Realtime API rejects anything lower
+
+
+def upsample_pcm16(pcm16: bytes, src_rate: int = MIC_RATE, dst_rate: int = REALTIME_INPUT_RATE) -> bytes:
+    """Linear-interpolation resample of mono PCM16.
+    ponytail: per-chunk, no filter; inaudible for speech recognition."""
+    import numpy as np
+
+    samples = np.frombuffer(pcm16, dtype=np.int16)
+    if samples.size == 0 or src_rate == dst_rate:
+        return pcm16
+    n_out = int(round(samples.size * dst_rate / src_rate))
+    x_out = np.linspace(0, samples.size - 1, n_out)
+    return np.interp(x_out, np.arange(samples.size), samples).astype(np.int16).tobytes()
+
+
 def semantic_turns_enabled() -> bool:
     """Let OpenAI's semantic VAD decide when the user finished speaking (default on)."""
     return os.getenv("JARVIS_SEMANTIC_TURNS", "true").lower() != "false"
@@ -453,6 +470,10 @@ class RealtimeSession:
         self._speak_active: bool = False
         self._input_buffer_committed: bool = False
         self._auto_response_pending: bool = False
+        self.last_committed_item_id: str = ""
+        # item_id -> transcript of the user's audio; collected by main.py after speaker verification
+        self._input_transcripts: dict[str, str] = {}
+        self._input_transcript_events: dict[str, asyncio.Event] = {}
 
     def reset_turn(self) -> None:
         """Reset the assistant turn state without touching the socket."""
@@ -536,7 +557,7 @@ class RealtimeSession:
         transcription_prompt = _transcription_prompt(user_name)
 
         input_audio_transcription: dict[str, Any] = {
-            "model": "whisper-1",
+            "model": os.getenv("JARVIS_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe"),
             "language": "en",
         }
         if transcription_prompt:
@@ -551,7 +572,7 @@ class RealtimeSession:
                 "input": {
                     "format": {
                         "type": "audio/pcm",
-                        "rate": 16000,
+                        "rate": REALTIME_INPUT_RATE,  # GA API minimum; mic audio is upsampled
                     },
                     "transcription": input_audio_transcription,
                     "turn_detection": _turn_detection_config(),
@@ -566,7 +587,6 @@ class RealtimeSession:
                 },
             },
             "tool_choice": "none",
-            "temperature": 0.6,
         }
         return {
             "type": "session.update",
@@ -777,6 +797,7 @@ class RealtimeSession:
             item_id = data.get("item_id", "?")
             log.info(f"📝 input_audio_buffer.committed | item_id={item_id}")
             self._input_buffer_committed = True
+            self.last_committed_item_id = item_id
             if self._commit_ack_event is not None:
                 self._commit_ack_event.set()
             if self.on_turn_end:
@@ -822,21 +843,25 @@ class RealtimeSession:
             transcript = ""
             for part in item.get("content") or []:
                 if isinstance(part, dict):
+                    # Typed text only: spoken audio is transcribed separately and
+                    # handed to main.py after speaker verification (wait_input_transcript).
                     if part.get("type") == "input_text":
                         transcript = part.get("text", "")
                         break
-                    elif part.get("type") == "input_audio":
-                        transcript = part.get("transcript", "")
-                        if transcript:
-                            break
             if transcript:
                 self._emit_user_transcript(transcript)
                 self._cancel_auto_response_if_pending()
 
     def _handle_transcript_event(self, evt_type: str, data: dict[str, Any]) -> None:
-        if evt_type == "conversation.item.input_audio_transcription.completed":
-            transcript = data.get("transcript", "")
-            self._emit_user_transcript(transcript)
+        if evt_type in (
+            "conversation.item.input_audio_transcription.completed",
+            "conversation.item.input_audio_transcription.failed",
+        ):
+            item_id = data.get("item_id", "")
+            transcript = (data.get("transcript") or "").strip()
+            log.info("🎤 realtime transcript", item_id=item_id, text=transcript, failed=evt_type.endswith("failed"))
+            self._input_transcripts[item_id] = transcript
+            self._input_transcript_event(item_id).set()
             self._cancel_auto_response_if_pending()
             return
 
@@ -979,6 +1004,25 @@ class RealtimeSession:
 
         log.info("tool_result", name=name, result=output[:200])
 
+    def _input_transcript_event(self, item_id: str) -> asyncio.Event:
+        if item_id not in self._input_transcript_events:
+            if len(self._input_transcript_events) > 50:  # drop old (rejected/unused) entries
+                self._input_transcript_events.clear()
+                self._input_transcripts.clear()
+            self._input_transcript_events[item_id] = asyncio.Event()
+        return self._input_transcript_events[item_id]
+
+    async def wait_input_transcript(self, item_id: str, timeout: float = 4.0) -> Optional[str]:
+        """Realtime's transcript of a committed audio item, or None if it doesn't arrive in time."""
+        if not item_id:
+            return None
+        try:
+            await asyncio.wait_for(self._input_transcript_event(item_id).wait(), timeout)
+        except asyncio.TimeoutError:
+            return None
+        self._input_transcript_events.pop(item_id, None)
+        return self._input_transcripts.pop(item_id, None)
+
     def _ws_alive(self) -> bool:
         return bool(self.ws) and self.ws.close_code is None
 
@@ -1085,7 +1129,7 @@ class RealtimeSession:
                 return
 
         try:
-            audio_b64 = base64.b64encode(pcm16_bytes).decode("ascii")
+            audio_b64 = base64.b64encode(upsample_pcm16(pcm16_bytes)).decode("ascii")
             if chunk_num <= 3:
                 log.info(f"🎵 Sending audio chunk #{chunk_num}: {chunk_len} bytes -> {len(audio_b64)} chars")
                 log.info(f"🔌 WebSocket state: open={self.ws.state.name if hasattr(self.ws, 'state') else 'unknown'}, close_code={self.ws.close_code}")
