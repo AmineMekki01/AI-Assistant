@@ -131,3 +131,15 @@ def test_server_commit_fires_turn_end_callback():
     session._handle_commit_event("input_audio_buffer.committed", {"item_id": "x"})
     assert fired == [True]
     assert session._input_buffer_committed is True
+
+
+def test_upsample_16k_to_24k_keeps_duration_and_shape():
+    import numpy as np
+
+    t = np.arange(1280) / 16000
+    tone = (np.sin(2 * np.pi * 440 * t) * 10000).astype(np.int16).tobytes()
+    out = np.frombuffer(rs.upsample_pcm16(tone), dtype=np.int16)
+    assert out.size == 1920  # 80 ms at 24 kHz
+    expected = (np.sin(2 * np.pi * 440 * np.linspace(0, t[-1], 1920)) * 10000)
+    assert np.max(np.abs(out - expected)) < 200  # same waveform, just more samples
+    assert rs.upsample_pcm16(b"") == b""

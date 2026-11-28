@@ -1224,10 +1224,21 @@ class JarvisWebSocketApp:
         self._live_streamed_turn = False
         await self.session.commit_audio()
 
-
         raw_audio = b"".join(buffered_chunks)
         if len(raw_audio) < 6400:  # ~200ms
             return
+
+        # Realtime already transcribes the committed audio (we only get here after
+        # speaker verification passed). Whisper upload is only the fallback.
+        wait = getattr(self.session, "wait_input_transcript", None)
+        transcript = await wait(self.session.last_committed_item_id) if wait else None
+        if transcript:
+            print(f"🎤 REALTIME_TRANSCRIPT | {transcript}")
+            self._on_transcript("user", transcript)
+            return
+        if transcript == "":
+            return  # transcribed as silence/noise
+        print("⏱️  Realtime transcript missing - falling back to Whisper", flush=True)
 
         try:
             from openai import AsyncOpenAI
