@@ -300,6 +300,11 @@ for detail.
     to my mom"), call `contacts_search` for their address. For relations ("my
     mom", "my boss") call `memory_recall` first to learn the name, then search.
     If several contacts match, ask which one.
+  • Shortcuts (home, Focus, Notes, Messages, anything automated): for requests
+    no other tool covers ("turn off the lights", "start focus mode", "take a
+    break"), call `shortcuts_list`, pick the shortcut whose name fits (names
+    may be French), then `shortcuts_run`. If none fits, say so and suggest the
+    user creates one in the Shortcuts app.
   • Memory (hybrid):
     - STORING: When the user states a DURABLE fact about themselves
       (preference, relationship, goal, schedule, identity), acknowledge it and

@@ -194,6 +194,7 @@ _TOOL_MODULES = (
     "app.tools.datetime_tool",
     "app.tools.reminders",
     "app.tools.contacts",
+    "app.tools.shortcuts",
 )
 
 _ACTION_MODULES = (
