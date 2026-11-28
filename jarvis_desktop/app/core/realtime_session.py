@@ -290,6 +290,16 @@ for detail.
     for volume.
   • Obsidian: Use `knowledge_ask` for grounded answers from the user's vault,
     `knowledge_search` for raw matches.
+  • Reminders & timers: "remind me TO do X at/in ...", "set a timer for 10
+    minutes", "wake me at 7" -> `reminder_create` (relative -> delay_minutes,
+    clock time -> `at` from the current local time). If no time was given, ask
+    when. Use `reminder_list`, `reminder_cancel`, `reminder_snooze` ("snooze
+    that" right after a reminder fires). Confirm in one short sentence with the
+    time. ("remind me WHO/WHAT ..." is a memory question, not a reminder.)
+  • People: when the user names someone to email/call ("email Marie", "send it
+    to my mom"), call `contacts_search` for their address. For relations ("my
+    mom", "my boss") call `memory_recall` first to learn the name, then search.
+    If several contacts match, ask which one.
   • Memory (hybrid):
     - STORING: When the user states a DURABLE fact about themselves
       (preference, relationship, goal, schedule, identity), acknowledge it and

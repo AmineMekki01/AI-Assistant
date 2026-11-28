@@ -1137,6 +1137,9 @@ class JarvisWebSocketApp:
             except Exception as e:
                 print(f"⚠️  Could not schedule music library pre-warm: {e}")
 
+            asyncio.create_task(self._reminder_loop())
+            asyncio.create_task(self._calendar_alert_loop())
+
             while True:
                 await asyncio.sleep(1)
                 
@@ -1144,6 +1147,60 @@ class JarvisWebSocketApp:
             print(f"X Connection error: {e}")
             if self.bridge:
                 self.bridge.send_status("error", str(e))
+
+    async def _reminder_loop(self, interval: float = 10.0) -> None:
+        """Speak reminders when they come due (checked every ``interval`` seconds)."""
+        from app.tools.reminders import pop_due_reminders
+
+        print("⏰ Reminder loop started", flush=True)
+        while True:
+            try:
+                for text in await asyncio.to_thread(pop_due_reminders):
+                    await self._announce(f"Reminder: {text}.")
+            except Exception as e:
+                print(f"⚠️  Reminder loop error: {e}", flush=True)
+            await asyncio.sleep(interval)
+
+    async def _calendar_alert_loop(self, interval: float = 60.0) -> None:
+        """Say "X starts in N minutes" once per event, ``JARVIS_CALENDAR_ALERT_MINUTES``
+        (default 10, 0 = off) before it starts."""
+        from datetime import datetime, timedelta
+
+        from app.actions.calendar import calendar_list, parse_event_starts
+
+        lead = float(os.getenv("JARVIS_CALENDAR_ALERT_MINUTES", "10"))
+        if lead <= 0:
+            return
+        print(f"📅 Calendar alerts on ({lead:g} min before events)", flush=True)
+        announced: set[tuple] = set()
+        while True:
+            try:
+                now = datetime.now().astimezone()
+                raw = await calendar_list(
+                    start=now.isoformat(), end=(now + timedelta(minutes=lead + 1)).isoformat()
+                )
+                for start, title in parse_event_starts(raw):
+                    key = (start, title)
+                    if key in announced or not (now < start <= now + timedelta(minutes=lead)):
+                        continue  # already said, or ongoing (Google includes in-progress events)
+                    announced.add(key)
+                    minutes = max(1, round((start - now).total_seconds() / 60))
+                    await self._announce(f"{title} starts in {minutes} minutes, at {start.strftime('%H:%M')}.")
+            except Exception as e:
+                print(f"⚠️  Calendar alert error: {e}", flush=True)
+            await asyncio.sleep(interval)
+
+    async def _announce(self, text: str) -> None:
+        """Proactively say something (reminders, alerts) without talking over the user."""
+        print(f"📣 [ANNOUNCE] {text}", flush=True)
+        if self.bridge:
+            self.bridge.send_status("connected", text)
+        if self.session is None:
+            return
+        await self._wait_until_user_done()
+        # Open the follow-up window so "snooze that" works without the wake word.
+        self._native_listening_window_until = time.time() + 300.0
+        await self.session.speak(text)
 
     def _drain_pending_voice_texts(self) -> None:
         """Send any speech captured before the realtime session was ready."""

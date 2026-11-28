@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 import os
 import re
 import time
@@ -85,6 +86,12 @@ class Orchestrator:
             tool_schemas = self._chat_tool_schemas()
 
             messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+            # The system prompt is cached, so its clock goes stale; give the real time every turn.
+            now = datetime.now().astimezone()
+            messages.append({
+                "role": "system",
+                "content": f"Current local time: {now.strftime('%A %Y-%m-%dT%H:%M%z')}",
+            })
             if context:
                 messages.append({"role": "system", "content": f"Context: {context}"})
             messages.extend(self._history)
