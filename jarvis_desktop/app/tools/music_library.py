@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ..core.logging import StructuredLog
 from ..runtime import tool
+from ..core.shell import run_osascript as _run_osascript
 
 
 log = StructuredLog(__name__)
@@ -49,18 +50,6 @@ def _get_lock() -> asyncio.Lock:
     if _LIBRARY_LOCK is None:
         _LIBRARY_LOCK = asyncio.Lock()
     return _LIBRARY_LOCK
-
-
-async def _run_osascript(script: str, timeout: float = 10.0) -> subprocess.CompletedProcess:
-    return await asyncio.wait_for(
-        asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: subprocess.run(
-                ["osascript", "-e", script], capture_output=True, text=True, timeout=timeout,
-            ),
-        ),
-        timeout=timeout + 1.0,
-    )
 
 
 def _cache_is_fresh() -> bool:

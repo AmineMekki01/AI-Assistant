@@ -36,6 +36,7 @@ from app.core import music_state
 from app.core.websocket_bridge import create_bridge, get_bridge
 from app.runtime import REGISTRY
 from app.runtime.orchestrator import Orchestrator
+from app.core.voice_listener import VAD_KEEP_THRESHOLD, VAD_START_THRESHOLD, run_native_voice_loop
 
 
 def is_music_playing(force_refresh: bool = False) -> bool:
@@ -64,6 +65,8 @@ class JarvisWebSocketApp:
         self._native_background_energy = 0.0
         self._native_pre_roll_audio: deque[bytes] = deque(maxlen=6)
         self._native_speech_streak = 0
+        self._server_turn_ended = threading.Event()
+        self._live_streamed_turn = False
         self._native_voice_last_status = ""
         self._native_voice_last_skip_reason = ""
         self._native_voice_last_heartbeat = 0.0
@@ -86,6 +89,13 @@ class JarvisWebSocketApp:
         # utterance is routed through it; the Realtime model is voice-only.
         self.orchestrator = Orchestrator()
         self._orchestrator_turn_in_progress = False
+        self._pending_orchestrator_text: str | None = None
+        self._current_turn_text = ""
+        self._current_turn_future = None
+        self._current_turn_spoke = False
+        # ponytail: plain int touched from two threads; fine under the GIL for a gate.
+        self._transcriptions_pending = 0
+        self._session_turns: list = []  # (datetime, user, assistant) not yet summarised
         
         self.audio_queue = queue.Queue()
         self.audio_thread: threading.Thread = None
@@ -396,7 +406,6 @@ class JarvisWebSocketApp:
         try:
             voice = self._activation_voice_settings()
             intro_sound_path = voice["introSoundPath"]
-            intro_duration_seconds = 3.0
             self._native_voice_cooldown_until = time.time() + 3.0
             self._native_clap_cooldown_until = time.time() + 2.0
             self._native_voice_armed = False
@@ -488,6 +497,51 @@ class JarvisWebSocketApp:
         if recording_duration < 4.0:
             return 1.8
         return 2.1
+
+    @staticmethod
+    def _update_speech_streak(streak: int, speech_prob: float) -> int:
+        """Silero-based start detector: confident frames count up, clear
+        non-speech counts down, in-between frames hold. A single soft syllable
+        no longer resets the count to zero."""
+        if speech_prob >= VAD_START_THRESHOLD:
+            return streak + 1
+        if speech_prob >= VAD_KEEP_THRESHOLD:
+            return streak
+        return max(0, streak - 1)
+
+    def _stream_live_audio(self, raw_audio: bytes) -> None:
+        """Send mic audio to Realtime as it is captured (semantic turn detection)."""
+        if self.session is None or self.event_loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self.session.append_audio(raw_audio), self.event_loop)
+
+    def _user_still_talking(self) -> bool:
+        """True while the user is mid-utterance or their words are still being transcribed."""
+        return self._native_voice_armed or self._transcriptions_pending > 0
+
+    async def _wait_until_user_done(self, max_wait: float = 15.0) -> None:
+        """Hold JARVIS's reply while the user keeps talking (turn-taking rule #1:
+        never talk over the user). A continuation that arrives meanwhile cancels
+        this turn via the merge in ``_dispatch_orchestrator_turn``."""
+        deadline = time.time() + max_wait
+        while self._user_still_talking() and time.time() < deadline:
+            await asyncio.sleep(0.05)
+
+    def _barge_in(self) -> None:
+        """The owner spoke over JARVIS: stop the voice now and drop the rest of the reply."""
+        self._clear_audio_queue()
+        if self.session is not None and self.event_loop is not None:
+            asyncio.run_coroutine_threadsafe(self.session.interrupt_active_response(), self.event_loop)
+        future = self._current_turn_future
+        if future is not None:
+            future.cancel()  # stops the remaining sentences of this reply
+        self._on_speaking(False)
+        # No post-speech grace periods: the user is already talking.
+        self._jarvis_last_output_at = 0.0
+        self._native_mic_resume_at = 0.0
+
+    def _on_server_turn_end(self) -> None:
+        self._server_turn_ended.set()
 
     def _set_voice_status(self, state: str, message: str) -> None:
         status_key = f"{state}:{message}"
@@ -600,382 +654,8 @@ class JarvisWebSocketApp:
         return cleaned
 
     def _native_voice_loop(self) -> None:
-        try:
-            import numpy as np
-            import pyaudio
-            from openwakeword.model import Model
-        except Exception as e:
-            print(f"⚠️  [VOICE] Native wake-word listener unavailable: {e}", flush=True)
-            self._set_voice_status("error", "Native wake word unavailable")
-            return
+        run_native_voice_loop(self)
 
-        voice_settings = self._voice_settings()
-        activation_threshold = max(0.2, min(0.8, 1.0 - float(voice_settings.get("sensitivity", 0.5))))
-        wake_word = str(voice_settings.get("wakeWord") or "Hey JARVIS")
-        wake_norm = self._normalize_wake_word(wake_word)
-
-        print(
-            f"🎙️ [VOICE] Starting native wake-word listener | wakeWord={wake_word} threshold={activation_threshold:.2f}",
-            flush=True,
-        )
-
-        try:
-            import openwakeword
-            from openwakeword.utils import download_models
-
-            print("🎙️ [VOICE] Ensuring wake-word models are available...", flush=True)
-            download_models()
-
-            wake_model = Model(inference_framework="onnx")
-            model_names = list(wake_model.models.keys())
-            print(f"🧠 [VOICE] openWakeWord models loaded: {', '.join(model_names)}", flush=True)
-        except Exception as e:
-            print(f"⚠️  [VOICE] Failed to load openWakeWord model: {e}", flush=True)
-            self._set_voice_status("error", "Wake word model unavailable")
-            return
-
-        p = None
-        stream = None
-        chunk_size = 1280
-        speech_threshold_floor = 0.0035
-        speech_threshold_multiplier = 3.5
-        speech_start_threshold_floor = 0.008
-        speech_start_threshold_multiplier = 5.0
-        min_recording_duration = 0.65
-        listen_window_seconds = 300.0  # 5 minutes follow-up window
-        speech_frames_required = 3
-
-        try:
-            p = pyaudio.PyAudio()
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=16000,
-                input=True,
-                frames_per_buffer=chunk_size,
-            )
-            print("🎙️ [VOICE] Microphone stream opened (16kHz mono)", flush=True)
-        except Exception as e:
-            print(f"⚠️  [VOICE] No microphone available: {e}", flush=True)
-            self._set_voice_status("error", "Microphone unavailable")
-            if p is not None:
-                p.terminate()
-            return
-
-        self._set_voice_status("connected", f'Wake word armed — say "{wake_word}"')
-        self._native_voice_started_at = time.time()
-
-        try:
-            while not self._native_voice_stop.is_set():
-                now = time.time()
-                music_playing = is_music_playing()
-                shared_music_override_active = music_state.voice_followup_override_active()
-                music_override_active = now < self._native_music_override_until
-                music_blocks_passive = music_playing and not (music_override_active or shared_music_override_active)
-
-                if self._activation_sequence_running:
-                    self._send_voice_debug(
-                        status="activation_sequence",
-                        armed=self._native_voice_armed,
-                        music_playing=music_playing,
-                        allow_passive_followup=False,
-                        skip_reason="Activation sequence running",
-                    )
-                    time.sleep(0.05)
-                    continue
-
-                if self.bridge and self.bridge.is_speaking:
-                    self._trace_native_voice_skip("JARVIS is speaking")
-                    self._send_voice_debug(
-                        status="muted_by_speaking",
-                        armed=self._native_voice_armed,
-                        music_playing=music_playing,
-                        allow_passive_followup=False,
-                        skip_reason="JARVIS is speaking",
-                    )
-                    if self._native_voice_armed:
-                        print("🔇 [VOICE] JARVIS speaking — aborting recording", flush=True)
-                        self._recording_audio_buffer = []
-                        self._audio_chunk_count = 0
-                        self._total_audio_sent = 0
-                        self.bridge.set_recording_state(False)
-                        self._native_voice_armed = False
-                    time.sleep(0.05)
-                    continue
-
-                if music_blocks_passive:
-                    self._trace_native_voice_skip("Music is playing")
-                    self._send_voice_debug(
-                        status="music_blocked",
-                        armed=self._native_voice_armed,
-                        music_playing=music_playing,
-                        allow_passive_followup=False,
-                        skip_reason="Music is playing",
-                    )
-                    print("🔇 [VOICE] Music is playing — passive follow-up paused", flush=True)
-                    if self._native_voice_armed:
-                        print("🔇 [VOICE] Music is playing — aborting recording", flush=True)
-                        self._recording_audio_buffer = []
-                        self._audio_chunk_count = 0
-                        self._total_audio_sent = 0
-                        if self.bridge:
-                            self.bridge.set_recording_state(False)
-                        self._native_voice_armed = False
-
-                if time.time() < self._native_mic_resume_at:
-                    remaining = self._native_mic_resume_at - time.time()
-                    self._trace_native_voice_skip(f"Mic resume delay active ({remaining:.2f}s left)")
-                    self._send_voice_debug(
-                        status="mic_resume_delay",
-                        armed=self._native_voice_armed,
-                        music_playing=music_playing,
-                        allow_passive_followup=False,
-                        skip_reason="Mic resume delay",
-                    )
-                    time.sleep(0.05)
-                    continue
-
-                try:
-                    raw_audio = stream.read(chunk_size, exception_on_overflow=False)
-                except Exception as e:
-                    print(f"⚠️  [VOICE] Mic read error: {e}", flush=True)
-                    time.sleep(0.1)
-                    continue
-
-                self._native_voice_frame_count += 1
-
-                try:
-                    audio = np.frombuffer(raw_audio, dtype=np.int16)
-                    if audio.size == 0:
-                        continue
-
-                    in_listening_window = time.time() < self._native_listening_window_until
-                    allow_passive_followup = in_listening_window and not music_blocks_passive
-                    self._trace_native_voice_heartbeat(
-                        armed=self._native_voice_armed,
-                        music_playing=music_playing,
-                        allow_passive_followup=allow_passive_followup,
-                    )
-
-                    if time.time() < self._native_voice_cooldown_until and not allow_passive_followup:
-                        remaining = self._native_voice_cooldown_until - time.time()
-                        self._trace_native_voice_skip(f"Commit cooldown active ({remaining:.2f}s left)")
-                        self._send_voice_debug(
-                            status="cooldown",
-                            armed=self._native_voice_armed,
-                            music_playing=music_playing,
-                            allow_passive_followup=allow_passive_followup,
-                            skip_reason="Commit cooldown",
-                        )
-                        continue
-
-                    seconds_since_output = time.time() - self._jarvis_last_output_at
-                    if seconds_since_output < 1.0:
-                        self._trace_native_voice_skip(f"Waiting after assistant output ({1.0 - seconds_since_output:.2f}s left)")
-                        self._send_voice_debug(
-                            status="post_assistant_output",
-                            armed=self._native_voice_armed,
-                            music_playing=music_playing,
-                            allow_passive_followup=allow_passive_followup,
-                            skip_reason="Waiting after assistant output",
-                        )
-                        continue
-
-                    if not self._native_voice_armed:
-                        if allow_passive_followup:
-                            self._trace_native_voice_skip("Passive follow-up listening")
-                            self._send_voice_debug(
-                                status="passive_followup",
-                                armed=False,
-                                music_playing=music_playing,
-                                allow_passive_followup=True,
-                                skip_reason="Passive follow-up listening",
-                            )
-                        else:
-                            self._trace_native_voice_skip("Waiting for wake word")
-                            self._send_voice_debug(
-                                status="waiting_for_wake_word",
-                                armed=False,
-                                music_playing=music_playing,
-                                allow_passive_followup=False,
-                                skip_reason="Waiting for wake word",
-                            )
-
-                    frame_energy = float(np.mean(np.abs(audio.astype(np.float32))) / 32768.0)
-                    dynamic_threshold = max(
-                        speech_threshold_floor,
-                        self._native_background_energy * speech_threshold_multiplier,
-                    )
-                    speech_start_threshold = max(
-                        speech_start_threshold_floor,
-                        self._native_background_energy * speech_start_threshold_multiplier,
-                        dynamic_threshold * 1.5,
-                    )
-                    is_speech_frame = frame_energy >= dynamic_threshold
-                    is_start_speech_frame = frame_energy >= speech_start_threshold
-
-                    if not self._native_voice_armed and not allow_passive_followup:
-                        if self._detect_clap_trigger(frame_energy):
-                            print("👏 [VOICE] Clap detected — activating assistant", flush=True)
-                            self._send_voice_debug(
-                                status="clap_detected",
-                                armed=False,
-                                music_playing=music_playing,
-                                allow_passive_followup=False,
-                                skip_reason="Clap trigger detected",
-                            )
-                            if music_playing:
-                                self._native_music_override_until = time.time() + 8.0
-                            self._trigger_activation_sequence("clap")
-                            self._native_last_frame_energy = frame_energy
-                            continue
-
-                        try:
-                            wake_model.predict(audio)
-                        except Exception as e:
-                            print(f"⚠️  [VOICE] Wake prediction failed: {e}", flush=True)
-                            self._native_last_frame_energy = frame_energy
-                            time.sleep(0.1)
-                            continue
-
-                        wake_scores: list[tuple[str, float]] = []
-                        for model_name, prediction_buffer in wake_model.prediction_buffer.items():
-                            if "jarvis" not in model_name.lower():
-                                continue
-                            try:
-                                scores = list(prediction_buffer)
-                                curr_score = float(scores[-1]) if scores else 0.0
-                                wake_scores.append((model_name, curr_score))
-                            except Exception:
-                                continue
-
-                        best_model, best_score = max(wake_scores, key=lambda item: item[1], default=("", 0.0))
-                        if best_model and best_score >= activation_threshold:
-                            print(f"🟢 [VOICE] Wake word detected: {best_model}={best_score:.2f} — activating assistant", flush=True)
-                            self._send_voice_debug(
-                                status="wake_word_detected",
-                                armed=False,
-                                music_playing=music_playing,
-                                allow_passive_followup=False,
-                                skip_reason="Wake word trigger detected",
-                            )
-                            if music_playing:
-                                self._native_music_override_until = time.time() + 8.0
-                                print("🔓 [VOICE] Wake word heard during music — enabling temporary mic override", flush=True)
-                            self._trigger_activation_sequence("wake_word")
-                            self._native_last_frame_energy = frame_energy
-                            continue
-
-                        self._native_last_frame_energy = frame_energy
-                        continue
-
-                    if not self._native_voice_armed and allow_passive_followup:
-                        self._native_pre_roll_audio.append(raw_audio)
-
-                        if is_start_speech_frame:
-                            self._native_voice_last_activity = time.time()
-                            self._native_background_energy = (
-                                self._native_background_energy * 0.99
-                            ) + (frame_energy * 0.01)
-                            self._native_speech_streak += 1
-                        elif is_speech_frame:
-                            self._native_background_energy = (
-                                self._native_background_energy * 0.995
-                            ) + (frame_energy * 0.005)
-                            self._native_speech_streak = max(0, self._native_speech_streak - 1)
-                        else:
-                            self._native_background_energy = (
-                                self._native_background_energy * 0.995
-                            ) + (frame_energy * 0.005)
-                            self._native_speech_streak = 0
-
-                        if self._native_speech_streak >= speech_frames_required:
-                            self._native_voice_armed = True
-                            self._native_voice_last_activity = time.time()
-                            self._native_recording_started_at = time.time()
-                            self._native_recording_has_speech = True
-                            self._recording_audio_buffer = list(self._native_pre_roll_audio)
-                            self._audio_chunk_count = len(self._recording_audio_buffer)
-                            self._total_audio_sent = sum(len(chunk) for chunk in self._recording_audio_buffer)
-                            self._native_pre_roll_audio.clear()
-                            print("🟡 [VOICE] Speech detected — starting native recording", flush=True)
-                            self._set_voice_status("connected", "Listening — speak your command")
-                            if self.bridge:
-                                self.bridge.set_recording_state(True)
-
-                        continue
-
-                    if is_speech_frame:
-                        self._native_voice_last_activity = time.time()
-                        self._native_recording_has_speech = True
-                        self._native_background_energy = (
-                            self._native_background_energy * 0.99
-                        ) + (frame_energy * 0.01)
-                    else:
-                        self._native_background_energy = (
-                            self._native_background_energy * 0.995
-                        ) + (frame_energy * 0.005)
-
-                    if self.bridge and self.bridge.is_recording:
-                        self._on_input_audio(raw_audio)
-
-                    recording_duration = time.time() - self._native_recording_started_at
-                    silence_timeout = self._native_silence_timeout(recording_duration)
-                    silence_duration = time.time() - self._native_voice_last_activity
-
-                    if recording_duration >= min_recording_duration and silence_duration >= silence_timeout:
-                        if not self._native_recording_has_speech:
-                            print("🛑 [VOICE] Silence detected without confirmed speech — discarding native buffer", flush=True)
-                            if self.bridge:
-                                self.bridge.set_recording_state(False)
-                            self._native_voice_armed = False
-                            self._native_voice_cooldown_until = time.time() + 0.5
-                            self._native_listening_window_until = time.time() + listen_window_seconds
-                            self._native_pre_roll_audio.clear()
-                            self._native_speech_streak = 0
-                            self._recording_audio_buffer = []
-                            continue
-
-                        print(f"🛑 [VOICE] Silence detected (energy={frame_energy:.4f}, silence={silence_duration:.1f}s) — committing native recording", flush=True)
-                        if self.bridge:
-                            self.bridge.set_recording_state(False)
-                        if self._recording_audio_buffer:
-                            self._on_commit_audio()
-                        self._native_voice_armed = False
-                        self._native_voice_cooldown_until = time.time() + 0.5
-                        self._native_listening_window_until = time.time() + listen_window_seconds
-                        self._native_pre_roll_audio.clear()
-                        self._native_speech_streak = 0
-                        print("🟡 [VOICE] Listening window extended — next 5 min no wake word needed", flush=True)
-                        self._set_voice_status("connected", "Listening window active — speak your command")
-
-                    self._native_last_frame_energy = frame_energy
-
-                except Exception as e:
-                    print(f"⚠️  [VOICE] Native iteration error: {e}", flush=True)
-                    import traceback
-                    traceback.print_exc()
-                    time.sleep(0.2)
-                    continue
-
-        except Exception as e:
-            print(f"💥 [VOICE] Native wake loop crashed: {e}", flush=True)
-            self._set_voice_status("error", "Wake word listener crashed")
-        finally:
-            self._native_voice_armed = False
-            try:
-                if stream is not None:
-                    stream.stop_stream()
-                    stream.close()
-            except Exception:
-                pass
-            try:
-                if p is not None:
-                    p.terminate()
-            except Exception:
-                pass
-            self._set_voice_status("connected", "Voice wake stopped")
-        
     def start(self):
         """Start the application."""
         print("=" * 60)
@@ -1076,6 +756,14 @@ class JarvisWebSocketApp:
             except Exception as e:
                 print(f"⚠️  Could not schedule music library pre-warm: {e}")
 
+            asyncio.create_task(self._reminder_loop())
+            asyncio.create_task(self._calendar_alert_loop())
+            asyncio.create_task(self._session_summary_loop())
+            asyncio.create_task(self._sync_local_memories())
+
+            from app.runtime.mcp_client import run_mcp_servers
+            asyncio.create_task(run_mcp_servers())
+
             while True:
                 await asyncio.sleep(1)
                 
@@ -1083,6 +771,81 @@ class JarvisWebSocketApp:
             print(f"X Connection error: {e}")
             if self.bridge:
                 self.bridge.send_status("error", str(e))
+
+    async def _reminder_loop(self, interval: float = 10.0) -> None:
+        """Speak reminders when they come due (checked every ``interval`` seconds)."""
+        from app.tools.reminders import pop_due_reminders
+
+        print("⏰ Reminder loop started", flush=True)
+        while True:
+            try:
+                for text in await asyncio.to_thread(pop_due_reminders):
+                    await self._announce(f"Reminder: {text}.")
+            except Exception as e:
+                print(f"⚠️  Reminder loop error: {e}", flush=True)
+            await asyncio.sleep(interval)
+
+    async def _calendar_alert_loop(self, interval: float = 60.0) -> None:
+        """Say "X starts in N minutes" once per event, ``JARVIS_CALENDAR_ALERT_MINUTES``
+        (default 10, 0 = off) before it starts."""
+        from datetime import datetime, timedelta
+
+        from app.actions.calendar import calendar_list, parse_event_starts
+
+        lead = float(os.getenv("JARVIS_CALENDAR_ALERT_MINUTES", "10"))
+        if lead <= 0:
+            return
+        print(f"📅 Calendar alerts on ({lead:g} min before events)", flush=True)
+        announced: set[tuple] = set()
+        while True:
+            try:
+                now = datetime.now().astimezone()
+                raw = await calendar_list(
+                    start=now.isoformat(), end=(now + timedelta(minutes=lead + 1)).isoformat()
+                )
+                for start, title in parse_event_starts(raw):
+                    key = (start, title)
+                    if key in announced or not (now < start <= now + timedelta(minutes=lead)):
+                        continue  # already said, or ongoing (Google includes in-progress events)
+                    announced.add(key)
+                    minutes = max(1, round((start - now).total_seconds() / 60))
+                    await self._announce(f"{title} starts in {minutes} minutes, at {start.strftime('%H:%M')}.")
+            except Exception as e:
+                print(f"⚠️  Calendar alert error: {e}", flush=True)
+            await asyncio.sleep(interval)
+
+    async def _session_summary_loop(self, interval: float = 60.0) -> None:
+        """Summarise a conversation once it has been quiet for IDLE_SECONDS."""
+        from datetime import datetime
+
+        from app.memory import sessions
+
+        while True:
+            await asyncio.sleep(interval)
+            turns = self._session_turns
+            if turns and (datetime.now().astimezone() - turns[-1][0]).total_seconds() >= sessions.IDLE_SECONDS:
+                self._session_turns = []
+                # ponytail: turns from the last <10 min are lost on quit; flush on shutdown if that matters.
+                await sessions.summarize_and_save(turns)
+
+    async def _sync_local_memories(self) -> None:
+        from app.tools.memory import sync_local_memories
+
+        moved = await sync_local_memories()
+        if moved:
+            print(f"🧠 Moved {moved} locally saved memories into Qdrant", flush=True)
+
+    async def _announce(self, text: str) -> None:
+        """Proactively say something (reminders, alerts) without talking over the user."""
+        print(f"📣 [ANNOUNCE] {text}", flush=True)
+        if self.bridge:
+            self.bridge.send_status("connected", text)
+        if self.session is None:
+            return
+        await self._wait_until_user_done()
+        # Open the follow-up window so "snooze that" works without the wake word.
+        self._native_listening_window_until = time.time() + 300.0
+        await self.session.speak(text)
 
     def _drain_pending_voice_texts(self) -> None:
         """Send any speech captured before the realtime session was ready."""
@@ -1243,26 +1006,82 @@ class JarvisWebSocketApp:
         if not cleaned or not self.event_loop:
             return
         if self._orchestrator_turn_in_progress:
-            print("⚠️  [ORCH] Turn already in progress - ignoring overlapping transcript", flush=True)
+            if not self._current_turn_spoke and self._current_turn_future is not None:
+                # User kept talking before JARVIS said anything: the previous
+                # utterance was a half-sentence ("remind me" ... "call my mom").
+                # Drop the in-flight turn and rerun with both parts joined.
+                merged = f"{self._current_turn_text} {cleaned}"
+                print(f"🔗 [ORCH] Continuation before reply - merging: {merged!r}", flush=True)
+                self._pending_orchestrator_text = merged
+                self._current_turn_future.cancel()
+                return
+            # ponytail: keep only the latest utterance; it runs after the current turn.
+            print("ℹ️  [ORCH] Turn in progress - queued follow-up transcript", flush=True)
+            self._pending_orchestrator_text = cleaned
             return
 
         self._orchestrator_turn_in_progress = True
+        self._current_turn_text = cleaned
+        self._current_turn_spoke = False
         future = asyncio.run_coroutine_threadsafe(
             self._run_orchestrator_turn(cleaned), self.event_loop
         )
+        self._current_turn_future = future
 
         def _release(_future):
             self._orchestrator_turn_in_progress = False
+            self._current_turn_future = None
+            pending, self._pending_orchestrator_text = self._pending_orchestrator_text, None
+            if pending:
+                self._dispatch_orchestrator_turn(pending)
 
         future.add_done_callback(_release)
 
     async def _run_orchestrator_turn(self, text: str) -> None:
-        """Run the orchestrator on one utterance, then speak the reply."""
+        """Run the orchestrator on one utterance, speaking sentences as they stream."""
+        pending: list[str] = []
+        speaker: asyncio.Future | None = None
+        streamed = False
+
+        async def _speak_pending() -> None:
+            # Whatever accumulated while the previous chunk played goes out as
+            # one chunk, keeping gaps between sentences short.
+            await self._wait_until_user_done()
+            while pending:
+                chunk = " ".join(pending)
+                pending.clear()
+                self._current_turn_spoke = True
+                try:
+                    await self.session.speak(chunk, emit_transcript=False)
+                except Exception as e:
+                    print(f"⚠️  [ORCH] speak failed: {e}", flush=True)
+
+        def _on_sentence(sentence: str) -> None:
+            nonlocal speaker, streamed
+            if self.session is None:
+                return
+            streamed = True
+            pending.append(sentence)
+            if speaker is None or speaker.done():
+                speaker = asyncio.ensure_future(_speak_pending())
+
         reply = ""
         try:
             if self.bridge:
                 self.bridge.send_status("connected", "Thinking…")
-            reply = await self.orchestrator.handle(text, on_event=self._on_orchestrator_event)
+            from app.memory.sessions import recent_summaries
+
+            reply = await self.orchestrator.handle(
+                text,
+                context=recent_summaries(),
+                on_event=self._on_orchestrator_event,
+                on_sentence=_on_sentence,
+            )
+        except asyncio.CancelledError:
+            # Superseded by a merged continuation; stop any speech we started.
+            if speaker is not None:
+                speaker.cancel()
+            raise
         except Exception as e:
             print(f"⚠️  [ORCH] Orchestrator failed: {e}", flush=True)
             reply = "Sorry, something went wrong while I was working on that."
@@ -1271,22 +1090,37 @@ class JarvisWebSocketApp:
                 self.bridge.send_status("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
 
         reply = (reply or "").strip()
-        if not reply:
-            return
-
-        # Always push the text to the UI transcript panel, even if the session
-        # isn't ready to speak yet (e.g. during startup).
-        if self.bridge:
+        if reply:
+            from datetime import datetime
+            self._session_turns.append((datetime.now().astimezone(), text, reply))
+        if os.getenv("MEMORY_AUTO_EXTRACT", "true").lower() == "true":
+            from app.memory import remember_new_facts
+            asyncio.ensure_future(remember_new_facts(text, reply))  # off the reply path
+        # Always push the full text to the UI, even if the session isn't ready.
+        if reply and self.bridge:
             self.bridge.send_transcript("assistant", reply)
 
         if self.session is None:
-            print(f"ℹ️  [ORCH] Session not ready, reply queued for display only: {reply[:120]}")
+            if reply:
+                print(f"ℹ️  [ORCH] Session not ready, reply queued for display only: {reply[:120]}")
             return
 
-        try:
-            await self.session.speak(reply)
-        except Exception as e:
-            print(f"⚠️  [ORCH] speak failed: {e}", flush=True)
+        if streamed:
+            if speaker is not None:
+                try:
+                    await speaker
+                except asyncio.CancelledError:  # barge-in while speaking
+                    speaker.cancel()
+                    raise
+            return
+
+        if reply:
+            await self._wait_until_user_done()
+            self._current_turn_spoke = True
+            try:
+                await self.session.speak(reply, emit_transcript=False)
+            except Exception as e:
+                print(f"⚠️  [ORCH] speak failed: {e}", flush=True)
 
     def _on_orchestrator_event(self, kind: str, payload: dict) -> None:
         """Surface orchestrator side-effects (mail drafts, status) to the UI."""
@@ -1392,17 +1226,36 @@ class JarvisWebSocketApp:
         return buf.getvalue()
 
     async def _commit_buffered_audio(self, buffered_chunks):
+        try:
+            await self._commit_and_transcribe(buffered_chunks)
+        finally:
+            self._transcriptions_pending = max(0, self._transcriptions_pending - 1)
+
+    async def _commit_and_transcribe(self, buffered_chunks):
         if self.session._commit_ack_event is not None:
             self.session._commit_ack_event.clear()
-        for chunk in buffered_chunks:
-            await self.session.append_audio(chunk)
-        await asyncio.sleep(0.3)
+        if not self._live_streamed_turn:
+            for chunk in buffered_chunks:
+                await self.session.append_audio(chunk)
+            await asyncio.sleep(0.3)
+        self._live_streamed_turn = False
         await self.session.commit_audio()
-
 
         raw_audio = b"".join(buffered_chunks)
         if len(raw_audio) < 6400:  # ~200ms
             return
+
+        # Realtime already transcribes the committed audio (we only get here after
+        # speaker verification passed). Whisper upload is only the fallback.
+        wait = getattr(self.session, "wait_input_transcript", None)
+        transcript = await wait(self.session.last_committed_item_id) if wait else None
+        if transcript:
+            print(f"🎤 REALTIME_TRANSCRIPT | {transcript}")
+            self._on_transcript("user", transcript)
+            return
+        if transcript == "":
+            return  # transcribed as silence/noise
+        print("⏱️  Realtime transcript missing - falling back to Whisper", flush=True)
 
         try:
             from openai import AsyncOpenAI
@@ -1432,7 +1285,8 @@ class JarvisWebSocketApp:
                 print(f"🎯 Preparing to commit... received {chunk_count} chunks, {total_sent} bytes")
                 
                 import time
-                time.sleep(0.2)
+                if not self._server_turn_ended.is_set():
+                    time.sleep(0.2)
                 
                 new_count = getattr(self, '_audio_chunk_count', 0)
                 if new_count > chunk_count:
@@ -1489,14 +1343,19 @@ class JarvisWebSocketApp:
                         flush=True,
                     )
 
+            # Fire and forget: the mic thread must keep listening while Whisper
+            # runs, or a continuation ("...to call my mom") is lost.
+            self._transcriptions_pending += 1
             future = asyncio.run_coroutine_threadsafe(
                 self._commit_buffered_audio(buffered_chunks),
                 self.event_loop
             )
-            try:
-                future.result(timeout=5)
-            except Exception as e:
-                print(f"⚠️  Error committing audio: {e}")
+
+            def _log_commit_error(f):
+                if not f.cancelled() and f.exception() is not None:
+                    print(f"⚠️  Error committing audio: {f.exception()}")
+
+            future.add_done_callback(_log_commit_error)
 
             self._total_audio_sent = 0
             self._audio_chunk_count = 0
@@ -1604,55 +1463,82 @@ class JarvisWebSocketApp:
             print(f"⚠️  [MAIL] Error sending confirmation: {e}")
         
     def _audio_player_thread(self):
-        """Play audio from queue with buffering for smooth playback."""
-        try:
-            import pyaudio
-            import time
-            
+        """Play queued JARVIS audio (24 kHz PCM16).
+
+        The output is reopened when a reply starts after a quiet gap, so it follows
+        the current default device (headphones plugged in, AirPods connected...).
+        PortAudio only re-reads devices after a full terminate, hence the reopen
+        (~8 ms warm). A failed write also reopens instead of killing the thread.
+        """
+        import pyaudio
+
+        reopen_after_idle = 2.0
+        min_buffer_size = 4800
+        idle_clear_seconds = 1.0
+        p = stream = None
+        device = ""
+
+        def open_output():
+            nonlocal p, stream, device
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                p.terminate()
             p = pyaudio.PyAudio()
-            
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=24000,
-                output=True,
-                frames_per_buffer=2048
-            )
-            
-            print("🔊 Audio output ready")
-            
-            audio_buffer = bytearray()
-            min_buffer_size = 4800
-            idle_clear_seconds = 1.0
-            
-            while True:
+            stream = p.open(format=pyaudio.paInt16, channels=1, rate=24000, output=True, frames_per_buffer=2048)
+            name = p.get_default_output_device_info().get("name", "?")
+            if name != device:
+                print(f"🔊 Audio output: {name}", flush=True)
+            device = name
+
+        def write(data: bytes):
+            try:
+                stream.write(data)
+            except Exception as e:
+                print(f"⚠️  Audio write failed ({e}) - reopening output", flush=True)
+                open_output()
+                stream.write(data)
+
+        try:
+            open_output()
+        except Exception as e:
+            print(f"X Audio error: {e}", flush=True)
+            return
+
+        audio_buffer = bytearray()
+        last_write = time.time()
+        while True:
+            try:
                 try:
                     audio_chunk = self.audio_queue.get(timeout=0.05)
-                    audio_buffer.extend(audio_chunk)
-                    
-                    while len(audio_buffer) >= min_buffer_size:
-                        write_size = min(len(audio_buffer), 4800)
-                        stream.write(bytes(audio_buffer[:write_size]))
-                        audio_buffer = audio_buffer[write_size:]
-                        
                 except queue.Empty:
-                    if len(audio_buffer) > 0:
-                        stream.write(bytes(audio_buffer))
+                    if audio_buffer:
+                        write(bytes(audio_buffer))
                         audio_buffer = bytearray()
+                        last_write = time.time()
                     if (
                         self.bridge
                         and self.bridge.is_speaking
-                        and len(audio_buffer) == 0
                         and (time.time() - self._jarvis_last_output_at) >= idle_clear_seconds
                     ):
                         self._on_speaking(False)
                     continue
-                    
-        except Exception as e:
-            print(f"X Audio error: {e}")
-            import traceback
-            traceback.print_exc()
 
+                if not audio_buffer and time.time() - last_write >= reopen_after_idle:
+                    open_output()  # new reply: pick up the current default device
+                audio_buffer.extend(audio_chunk)
+                while len(audio_buffer) >= min_buffer_size:
+                    write(bytes(audio_buffer[:min_buffer_size]))
+                    audio_buffer = audio_buffer[min_buffer_size:]
+                    last_write = time.time()
+            except Exception as e:
+                print(f"X Audio error: {e}", flush=True)
+                audio_buffer = bytearray()
+                time.sleep(0.5)  # e.g. no output device at all; retry on the next reply
+                last_write = 0.0
 
 def main():
     """Main entry point."""

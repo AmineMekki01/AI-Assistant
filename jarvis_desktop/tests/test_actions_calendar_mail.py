@@ -120,3 +120,18 @@ async def test_mail_account_resolution_and_send_routing(monkeypatch, temp_home):
 
     assert await mail_action.mail_send(to="x@example.com", subject="Hi", body="Body", account="zimbra", confirmed=True) == "zimbra sent"
     assert zimbra_calls == {"to": "x@example.com", "subject": "Hi", "body": "Body"}
+
+
+def test_parse_event_starts_reads_google_and_apple_lines():
+    from app.actions.calendar import parse_event_starts
+
+    raw = """── Google Calendar ──
+    2 event(s) on 'primary':
+      • Fri Nov 28, 2026 03:00 PM -> Fri Nov 28, 2026 04:00 PM | Team sync @ Room 4
+      • 2026-11-29 (all-day) | Birthday
+── Apple Calendar ──
+    1 Apple Calendar event(s):
+      • Fri Nov 28, 2026 09:05 AM -> 10:00 AM [Travail] | Dentist"""
+    events = parse_event_starts(raw)
+    assert [(e[0].strftime("%H:%M"), e[1]) for e in events] == [("15:00", "Team sync"), ("09:05", "Dentist")]
+    assert events[0][0].tzinfo is not None
