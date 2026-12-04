@@ -4,7 +4,13 @@ API handlers organized by domain.
 
 from .health import handle_health, handle_dashboard_health
 from .system import handle_system_metrics
-from .google import handle_google_status, handle_google_disconnect, handle_oauth_callback, handle_auth_success
+from .google import (
+    handle_google_status,
+    handle_google_disconnect,
+    handle_google_auth_state,
+    handle_oauth_callback,
+    handle_auth_success,
+)
 from .zimbra import handle_zimbra_test, handle_zimbra_status
 from .apple_calendar import (
     handle_apple_calendar_test,

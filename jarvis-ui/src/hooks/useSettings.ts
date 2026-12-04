@@ -351,10 +351,23 @@ export function useSettings() {
     }
   }, [settings.obsidian.vaultPath])
 
-  const initiateGoogleAuth = useCallback(() => {
+  const initiateGoogleAuth = useCallback(async () => {
     if (!settings.google.clientId) return
-    
+
+    // Open the window during the click (or the browser blocks it), then point it at Google.
+    const popup = window.open('', '_blank', 'width=500,height=600')
+    let state = ''
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/google/auth_state`)
+      state = (await response.json()).state
+    } catch {
+      popup?.close()
+      setError('Could not start Google sign-in: backend not reachable')
+      return
+    }
+
     const params = new URLSearchParams({
+      state,
       client_id: settings.google.clientId,
       redirect_uri: settings.google.redirectUri,
       response_type: 'code',
@@ -363,11 +376,7 @@ export function useSettings() {
       prompt: 'consent'
     })
     
-    window.open(
-      `https://accounts.google.com/o/oauth2/v2/auth?${params}`,
-      '_blank',
-      'width=500,height=600'
-    )
+    if (popup) popup.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`
   }, [settings.google])
 
   const disconnectGoogle = useCallback(async () => {

@@ -26,6 +26,28 @@ def allowed_origins() -> list[str]:
     return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
 
 
+@web.middleware
+async def origin_guard(request, handler):
+    """Refuse requests sent by any other website. CORS alone only hides the response;
+    this stops the request itself. No Origin header (curl, the OAuth redirect) passes."""
+    origin = request.headers.get("Origin")
+    if origin and origin.rstrip("/") not in allowed_origins():
+        return web.json_response({"error": "origin not allowed"}, status=403)
+    return await handler(request)
+
+
+def build_http_app() -> web.Application:
+    app = web.Application(middlewares=[origin_guard])
+    options = aiohttp_cors.ResourceOptions(
+        allow_credentials=True, expose_headers="*", allow_headers="*", allow_methods="*"
+    )
+    cors = aiohttp_cors.setup(app, defaults={origin: options for origin in allowed_origins()})
+    register_routes(app)
+    for route in list(app.router.routes()):
+        cors.add(route)
+    return app
+
+
 class WebSocketBridge:
     """
     Bridges React frontend WebSocket to OpenAI Realtime API.
@@ -81,23 +103,7 @@ class WebSocketBridge:
             self.server = await self._serve_ws()
             print(f"🚀 WebSocket bridge ready at ws://{self.host}:{self.port}/ws")
             
-            app = web.Application()
-            
-            cors = aiohttp_cors.setup(app, defaults={
-                "*": aiohttp_cors.ResourceOptions(
-                    allow_credentials=True,
-                    expose_headers="*",
-                    allow_headers="*",
-                    allow_methods="*"
-                )
-            })
-            
-            register_routes(app)
-            
-            for route in list(app.router.routes()):
-                cors.add(route)
-            
-            runner = web.AppRunner(app)
+            runner = web.AppRunner(build_http_app())
             await runner.setup()
             site = web.TCPSite(runner, self.host, self.port + 1)
             await site.start()
