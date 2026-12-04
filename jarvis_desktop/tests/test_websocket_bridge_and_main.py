@@ -409,7 +409,7 @@ async def test_main_routes_user_transcript_through_orchestrator(monkeypatch):
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         return f"Orchestrator reply to: {text}"
 
     def fake_run_coroutine_threadsafe(coro, loop):
@@ -459,7 +459,7 @@ async def test_main_streams_sentences_and_queues_overlapping_transcript(monkeypa
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         handled.append(text)
         on_sentence("First sentence.")
         if len(handled) == 1:
@@ -890,7 +890,7 @@ async def test_continuation_before_reply_merges_into_one_turn(monkeypatch):
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         handled.append(text)
         if len(handled) == 1:
             first_started.set()
@@ -937,7 +937,7 @@ async def test_reply_is_held_while_user_keeps_talking_then_merged(monkeypatch):
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         handled.append(text)
         reply = "What should I remind you of?" if len(handled) == 1 else "Reminder set to call your mom."
         on_sentence(reply)

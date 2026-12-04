@@ -1076,6 +1076,8 @@ class JarvisWebSocketApp:
                 context=recent_summaries(),
                 on_event=self._on_orchestrator_event,
                 on_sentence=_on_sentence,
+                # Already said "let me look" out loud: no second announcement.
+                announce_tools=lambda: not getattr(self.session, "ack_spoke", False),
             )
         except asyncio.CancelledError:
             # Superseded by a merged continuation; stop any speech we started.
@@ -1086,6 +1088,8 @@ class JarvisWebSocketApp:
             print(f"⚠️  [ORCH] Orchestrator failed: {e}", flush=True)
             reply = "Sorry, something went wrong while I was working on that."
         finally:
+            if self.session is not None:
+                self.session.ack_spoke = False
             if self.bridge:
                 self.bridge.send_status("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
 
@@ -1240,6 +1244,11 @@ class JarvisWebSocketApp:
             await asyncio.sleep(0.3)
         self._live_streamed_turn = False
         await self.session.commit_audio()
+
+        from app.core.realtime_session import instant_ack_enabled
+        if instant_ack_enabled() and len(b"".join(buffered_chunks)) >= 6400:
+            # React at once ("Hmm, Nvidia, let me look") while the brain works.
+            asyncio.ensure_future(self.session.acknowledge(self.session.last_committed_item_id))
 
         raw_audio = b"".join(buffered_chunks)
         if len(raw_audio) < 6400:  # ~200ms

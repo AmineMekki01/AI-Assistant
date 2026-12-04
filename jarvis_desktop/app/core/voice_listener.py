@@ -19,7 +19,7 @@ from .realtime_session import semantic_turns_enabled
 VAD_START_THRESHOLD = float(os.getenv("JARVIS_VAD_START_THRESHOLD", "0.6"))
 VAD_KEEP_THRESHOLD = float(os.getenv("JARVIS_VAD_KEEP_THRESHOLD", "0.35"))
 # With semantic turns the server decides the end; this is only a safety net.
-SEMANTIC_FALLBACK_SILENCE_SECONDS = 3.0
+SEMANTIC_FALLBACK_SILENCE_SECONDS = float(os.getenv("JARVIS_FALLBACK_SILENCE_SECONDS", "1.5"))
 
 # Barge-in: while JARVIS talks, the mic keeps listening; speech that passes speaker
 # verification (the owner, not JARVIS's own echo, which scores ~0) interrupts it.
