@@ -5,6 +5,7 @@ WebSocket Bridge - Connects React Frontend to OpenAI Realtime API
 import base64
 import asyncio
 import json
+import os
 import threading
 from typing import Any, Callable, Optional
 
@@ -14,6 +15,15 @@ import aiohttp_cors
 import websockets
 
 from ..api.routes import register_routes
+
+
+DEFAULT_UI_ORIGINS = "http://localhost:5175,http://127.0.0.1:5175"
+
+
+def allowed_origins() -> list[str]:
+    """Browser origins allowed to talk to JARVIS (``JARVIS_UI_ORIGINS``, comma-separated)."""
+    raw = os.getenv("JARVIS_UI_ORIGINS") or DEFAULT_UI_ORIGINS
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
 
 
 class WebSocketBridge:
@@ -68,13 +78,7 @@ class WebSocketBridge:
         asyncio.set_event_loop(self.loop)
         
         async def start_servers():
-            self.server = await websockets.serve(
-                self._handle_client,
-                self.host,
-                self.port,
-                ping_interval=20,
-                ping_timeout=10
-            )
+            self.server = await self._serve_ws()
             print(f"🚀 WebSocket bridge ready at ws://{self.host}:{self.port}/ws")
             
             app = web.Application()
@@ -105,6 +109,18 @@ class WebSocketBridge:
             self.loop.run_forever()
         except asyncio.CancelledError:
             pass
+
+    async def _serve_ws(self):
+        # Browsers always send Origin, so any other website is refused (403).
+        # None = no Origin header: local non-browser clients (scripts, tests).
+        return await websockets.serve(
+            self._handle_client,
+            self.host,
+            self.port,
+            origins=[*allowed_origins(), None],
+            ping_interval=20,
+            ping_timeout=10,
+        )
 
     @staticmethod
     def _decode_message(message: str) -> dict[str, Any]:

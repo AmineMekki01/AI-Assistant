@@ -685,7 +685,7 @@ class JarvisWebSocketApp:
         self.audio_thread.start()
         
         print("\n✅ JARVIS is running!")
-        print("🌐 Open http://localhost:5173 in your browser")
+        print("🌐 Open http://localhost:5175 in your browser")
         print("\nPress Ctrl+C to stop")
         
         try:
