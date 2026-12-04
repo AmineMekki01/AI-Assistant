@@ -211,7 +211,6 @@ def run_native_voice_loop(app) -> None:
                     allow_passive_followup=False,
                     skip_reason="Music is playing",
                 )
-                print("🔇 [VOICE] Music is playing — passive follow-up paused", flush=True)
                 if app._native_voice_armed:
                     print("🔇 [VOICE] Music is playing — aborting recording", flush=True)
                     app._recording_audio_buffer = []
@@ -344,6 +343,10 @@ def run_native_voice_loop(app) -> None:
                         except Exception:
                             continue
 
+                    # Read every pass (cached by file mtime): a new sensitivity applies at once.
+                    activation_threshold = max(
+                        0.2, min(0.8, 1.0 - float(app._voice_settings().get("sensitivity", 0.5)))
+                    )
                     best_model, best_score = max(wake_scores, key=lambda item: item[1], default=("", 0.0))
                     if best_model and best_score >= activation_threshold:
                         print(f"🟢 [VOICE] Wake word detected: {best_model}={best_score:.2f} — activating assistant", flush=True)
@@ -418,7 +421,6 @@ def run_native_voice_loop(app) -> None:
                             app.bridge.set_recording_state(False)
                         app._native_voice_armed = False
                         app._native_voice_cooldown_until = time.time() + 0.5
-                        app._native_listening_window_until = time.time() + listen_window_seconds
                         app._native_pre_roll_audio.clear()
                         app._native_speech_streak = 0
                         app._recording_audio_buffer = []

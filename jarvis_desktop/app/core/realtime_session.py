@@ -820,7 +820,6 @@ class RealtimeSession:
             audio_delta = data.get("delta", "")
             if audio_delta:
                 self._response_audio_seen = True
-                log.info(f"🎵 {evt_type} | {len(audio_delta)} chars")
                 if self.on_audio:
                     try:
                         audio_bytes = base64.b64decode(audio_delta)

@@ -28,6 +28,27 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+_settings_file_cache: tuple = (None, None, {})  # (path, mtime, parsed)
+
+
+def load_settings_file() -> dict:
+    """``~/.jarvis/settings.json``, re-read only when the file changes. The voice loop
+    asks many times a second, and a save from the UI must apply without a restart."""
+    global _settings_file_cache
+    path = Path.home() / ".jarvis" / "settings.json"
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return {}
+    if _settings_file_cache[:2] != (path, mtime):
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            data = {}
+        _settings_file_cache = (path, mtime, data if isinstance(data, dict) else {})
+    return _settings_file_cache[2]
+
+
 class Settings:
     """Application settings loaded from environment variables."""
     
@@ -63,51 +84,30 @@ class Settings:
     @property
     def personal_info(self) -> dict:
         """Load personal info from saved settings."""
-        settings_path = Path.home() / ".jarvis" / "settings.json"
-        if settings_path.exists():
-            try:
-                with open(settings_path) as f:
-                    settings = json.load(f)
-                    return settings.get("personal", {})
-            except Exception:
-                pass
-        return {}
+        return load_settings_file().get("personal", {}) or {}
 
     @property
     def voice_settings(self) -> dict:
         """Load voice wake-word settings from saved settings."""
-        settings_path = Path.home() / ".jarvis" / "settings.json"
-        if settings_path.exists():
-            try:
-                with open(settings_path) as f:
-                    settings = json.load(f)
-                    voice = settings.get("voice", {})
-                    return {
-                        "enabled": bool(voice.get("enabled", True)),
-                        "wakeWord": voice.get("wakeWord", "Hey JARVIS"),
-                        "sensitivity": float(voice.get("sensitivity", 0.5)),
-                        "clapEnabled": bool(voice.get("clapEnabled", True)),
-                        "introSoundPath": voice.get("introSoundPath") or os.getenv("JARVIS_ACTIVATION_SOUND_PATH") or _default_activation_sound_path(),
-                        "activationGreeting": voice.get(
-                            "activationGreeting",
-                            os.getenv("JARVIS_ACTIVATION_GREETING", "Welcome home, sir."),
-                        ),
-                        "announceStatus": bool(voice.get("announceStatus", True)),
-                        "announceCalendar": bool(voice.get("announceCalendar", True)),
-                    }
-            except Exception:
-                pass
+        voice = load_settings_file().get("voice") or {}
+        try:
+            sensitivity = float(voice.get("sensitivity", 0.5))
+        except (TypeError, ValueError):
+            sensitivity = 0.5
         return {
-            "enabled": True,
-            "wakeWord": "Hey JARVIS",
-            "sensitivity": 0.5,
-            "clapEnabled": True,
-            "introSoundPath": os.getenv("JARVIS_ACTIVATION_SOUND_PATH") or _default_activation_sound_path(),
-            "activationGreeting": os.getenv("JARVIS_ACTIVATION_GREETING", "Welcome home, sir."),
-            "announceStatus": True,
-            "announceCalendar": True,
+            "enabled": bool(voice.get("enabled", True)),
+            "wakeWord": voice.get("wakeWord", "Hey JARVIS"),
+            "sensitivity": sensitivity,
+            "clapEnabled": bool(voice.get("clapEnabled", True)),
+            "introSoundPath": voice.get("introSoundPath") or os.getenv("JARVIS_ACTIVATION_SOUND_PATH") or _default_activation_sound_path(),
+            "activationGreeting": voice.get(
+                "activationGreeting",
+                os.getenv("JARVIS_ACTIVATION_GREETING", "Welcome home, sir."),
+            ),
+            "announceStatus": bool(voice.get("announceStatus", True)),
+            "announceCalendar": bool(voice.get("announceCalendar", True)),
         }
-    
+
     @property
     def google_enabled(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)

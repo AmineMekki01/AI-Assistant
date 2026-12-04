@@ -659,9 +659,11 @@ def test_main_speaker_verification_rejects_non_enrolled_voice(monkeypatch):
     )
 
     monkeypatch.setattr(main.time, "sleep", lambda seconds: None)
+    app._native_listening_window_until = 1234.0
 
     app._on_commit_audio()
 
+    assert app._native_listening_window_until == 1234.0  # a stranger's voice does not renew the window
     assert app.session.commits == 0
     assert app._recording_audio_buffer == []
     assert app._native_voice_armed is False
@@ -1007,3 +1009,20 @@ def test_barge_in_stops_voice_and_cancels_reply():
     assert cancelled == [True]
     assert speaking[-1] is False
     assert app._jarvis_last_output_at == 0.0 and app._native_mic_resume_at == 0.0
+
+
+@pytest.mark.asyncio
+async def test_activation_summary_falls_back_to_text_when_the_briefing_agent_fails(monkeypatch):
+    main = importlib.import_module("main")
+    app = main.JarvisWebSocketApp()
+
+    async def failing_call(name, args):
+        return {"ok": False, "error": "boom"}
+
+    async def fallback():
+        return "Connections are online."
+
+    monkeypatch.setattr(main.REGISTRY, "call", failing_call)
+    monkeypatch.setattr(app, "_build_activation_summary_fallback", fallback)
+
+    assert await app._build_activation_summary() == "Connections are online."

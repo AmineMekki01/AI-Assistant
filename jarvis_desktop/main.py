@@ -339,7 +339,7 @@ class JarvisWebSocketApp:
         except Exception as e:
             print(f"⚠️  [VOICE] Startup briefing agent lookup failed: {e}; using fallback summary", flush=True)
 
-        return self._build_activation_summary_fallback()
+        return await self._build_activation_summary_fallback()
 
     async def _build_activation_summary_fallback(self) -> str:
         voice = self._activation_voice_settings()
@@ -1326,7 +1326,7 @@ class JarvisWebSocketApp:
                     self._native_recording_has_speech = False
                     self._native_voice_armed = False
                     self._native_voice_cooldown_until = time.time() + 1.0
-                    self._native_listening_window_until = time.time() + 300.0
+                    # Not the owner: do not renew the listening window, or a TV keeps it open forever.
                     self._native_speech_streak = 0
                     self._native_pre_roll_audio.clear()
                     if self.bridge:
