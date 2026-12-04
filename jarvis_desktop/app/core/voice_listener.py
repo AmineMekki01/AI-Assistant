@@ -30,6 +30,113 @@ BARGE_IN_SPEECH_FRAMES = 4  # ~320 ms of confident speech first
 BARGE_IN_CHECK_EVERY = 0.3  # seconds between verifications (~17 ms each)
 
 
+MIC_ERRORS_BEFORE_REOPEN = 3
+MIC_DEVICE_CHECK_SECONDS = 2.0
+
+
+def default_input_device_id() -> int | None:
+    """macOS id of the current default microphone (changes when AirPods or a headset
+    connect). Read straight from CoreAudio: PortAudio only notices after a full restart.
+    None anywhere it cannot be read, which simply disables the device-change check."""
+    try:
+        import ctypes
+
+        core_audio = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+
+        class _Address(ctypes.Structure):
+            _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32), ("element", ctypes.c_uint32)]
+
+        def fourcc(code: str) -> int:
+            return int.from_bytes(code.encode(), "big")
+
+        address = _Address(fourcc("dIn "), fourcc("glob"), 0)  # default input, global scope
+        device = ctypes.c_uint32(0)
+        size = ctypes.c_uint32(ctypes.sizeof(device))
+        error = core_audio.AudioObjectGetPropertyData(
+            1, ctypes.byref(address), 0, None, ctypes.byref(size), ctypes.byref(device)
+        )
+        return device.value if error == 0 and device.value else None
+    except Exception:
+        return None
+
+
+class Microphone:
+    """16 kHz mono input that survives read errors and follows the default device."""
+
+    def __init__(self, pyaudio_module, chunk_size: int, device_id=default_input_device_id):
+        self._pyaudio = pyaudio_module
+        self._chunk_size = chunk_size
+        self._device_id = device_id
+        self._p = None
+        self._stream = None
+        self._errors = 0
+        self._opened_device = None
+        self._last_check = 0.0
+        self.name = ""
+
+    def open(self) -> None:
+        self.close()
+        self._p = self._pyaudio.PyAudio()
+        self._stream = self._p.open(
+            format=self._pyaudio.paInt16, channels=1, rate=16000, input=True,
+            frames_per_buffer=self._chunk_size,
+        )
+        self._opened_device = self._device_id()
+        self._errors = 0
+        try:
+            self.name = self._p.get_default_input_device_info().get("name", "?")
+        except Exception:
+            self.name = "?"
+        print(f"🎙️ [VOICE] Microphone: {self.name} (16kHz mono)", flush=True)
+
+    def close(self) -> None:
+        for closer in (
+            lambda: self._stream.stop_stream(), lambda: self._stream.close(), lambda: self._p.terminate(),
+        ):
+            try:
+                closer()
+            except Exception:
+                pass
+        self._stream = self._p = None
+
+    def _reopen(self, why: str) -> bool:
+        print(f"🎙️ [VOICE] Reopening microphone: {why}", flush=True)
+        try:
+            self.open()
+            return True
+        except Exception as e:
+            print(f"⚠️  [VOICE] Microphone reopen failed: {e}", flush=True)
+            time.sleep(1.0)  # e.g. no input device at all; try again on the next read
+            return False
+
+    def follow_default_device(self) -> None:
+        """Call only while idle (reopening drops a few frames): switch to a new default mic."""
+        now = time.time()
+        if now - self._last_check < MIC_DEVICE_CHECK_SECONDS:
+            return
+        self._last_check = now
+        current = self._device_id()
+        if current is not None and current != self._opened_device:
+            self._reopen("default input device changed")
+
+    def read(self) -> bytes | None:
+        """One frame, or None if the mic failed (it is reopened after a few failures)."""
+        if self._stream is None and not self._reopen("no open stream"):
+            return None
+        try:
+            data = self._stream.read(self._chunk_size, exception_on_overflow=False)
+            self._errors = 0
+            return data
+        except Exception as e:
+            self._errors += 1
+            print(f"⚠️  [VOICE] Mic read error: {e}", flush=True)
+            if self._errors >= MIC_ERRORS_BEFORE_REOPEN:
+                self._reopen(f"{self._errors} read errors in a row")
+            else:
+                time.sleep(0.1)
+            return None
+
+
 def start_recording(app, initial_chunks, semantic_turns: bool) -> None:
     """Arm a recording seeded with audio already captured (pre-roll / barge-in window)."""
     app._native_voice_armed = True
@@ -116,28 +223,18 @@ def run_native_voice_loop(app) -> None:
         app._set_voice_status("error", "Wake word model unavailable")
         return
 
-    p = None
-    stream = None
     chunk_size = 1280  # 80 ms @ 16 kHz
+    mic = Microphone(pyaudio, chunk_size)
     min_recording_duration = 0.65
     listen_window_seconds = 300.0  # 5 minutes follow-up window
     speech_frames_required = 2  # ~160 ms of confident speech
 
     try:
-        p = pyaudio.PyAudio()
-        stream = p.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=16000,
-            input=True,
-            frames_per_buffer=chunk_size,
-        )
-        print("🎙️ [VOICE] Microphone stream opened (16kHz mono)", flush=True)
+        mic.open()
     except Exception as e:
         print(f"⚠️  [VOICE] No microphone available: {e}", flush=True)
         app._set_voice_status("error", "Microphone unavailable")
-        if p is not None:
-            p.terminate()
+        mic.close()
         return
 
     app._set_voice_status("connected", f'Wake word armed — say "{wake_word}"')
@@ -166,7 +263,9 @@ def run_native_voice_loop(app) -> None:
             barge_recording = barge_in and app._native_voice_armed
             if app.bridge and app.bridge.is_speaking and barge_in and not barge_recording:
                 # Keep listening while JARVIS talks: interrupt only for the owner's voice.
-                raw_audio = stream.read(chunk_size, exception_on_overflow=False)
+                raw_audio = mic.read()
+                if raw_audio is None:
+                    continue
                 barge_frames.append(raw_audio)
                 barge_prob = float(vad.predict(np.frombuffer(raw_audio, dtype=np.int16), frame_size=640))
                 barge_streak = app._update_speech_streak(barge_streak, barge_prob)
@@ -233,11 +332,10 @@ def run_native_voice_loop(app) -> None:
                 time.sleep(0.05)
                 continue
 
-            try:
-                raw_audio = stream.read(chunk_size, exception_on_overflow=False)
-            except Exception as e:
-                print(f"⚠️  [VOICE] Mic read error: {e}", flush=True)
-                time.sleep(0.1)
+            if not app._native_voice_armed:
+                mic.follow_default_device()  # AirPods / headset connected or removed
+            raw_audio = mic.read()
+            if raw_audio is None:
                 continue
 
             app._native_voice_frame_count += 1
@@ -453,15 +551,5 @@ def run_native_voice_loop(app) -> None:
         app._set_voice_status("error", "Wake word listener crashed")
     finally:
         app._native_voice_armed = False
-        try:
-            if stream is not None:
-                stream.stop_stream()
-                stream.close()
-        except Exception:
-            pass
-        try:
-            if p is not None:
-                p.terminate()
-        except Exception:
-            pass
+        mic.close()
         app._set_voice_status("connected", "Voice wake stopped")
