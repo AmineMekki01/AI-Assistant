@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
-import subprocess
 from typing import Dict
 
 from ..runtime import tool
+from ..core.shell import run_osascript as _run_osascript
 
 
 _MUSIC_CONTROL_SCRIPTS: Dict[str, str] = {
@@ -17,18 +16,6 @@ _MUSIC_CONTROL_SCRIPTS: Dict[str, str] = {
     "previous": 'tell application "Music" to previous track',
     "playpause": 'tell application "Music" to playpause',
 }
-
-
-async def _run_osascript(script: str, timeout: float = 10.0) -> subprocess.CompletedProcess:
-    return await asyncio.wait_for(
-        asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: subprocess.run(
-                ["osascript", "-e", script], capture_output=True, text=True, timeout=timeout,
-            ),
-        ),
-        timeout=timeout + 1.0,
-    )
 
 
 @tool(

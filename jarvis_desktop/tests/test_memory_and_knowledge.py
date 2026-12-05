@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.memory import retrieval
 from app.tools import knowledge, memory
 
 
@@ -109,7 +110,7 @@ async def test_memory_remember_success_and_normalizes_category(monkeypatch):
     client = FakeMemoryHTTPClient(get_status=404)
     fake_openai = FakeMemoryClient([0.1, 0.2])
 
-    monkeypatch.setattr(memory, "_get_client", lambda: fake_openai)
+    monkeypatch.setattr(retrieval, "_get_client", lambda: fake_openai)
     monkeypatch.setattr(memory.httpx, "AsyncClient", lambda *args, **kwargs: client)
     monkeypatch.setattr(memory, "_qdrant_url", lambda: "http://qdrant.test")
     monkeypatch.setattr(memory, "_user_id", lambda: "user-123")
@@ -129,7 +130,7 @@ async def test_memory_remember_falls_back_to_local_store(temp_home, monkeypatch)
     client = FakeMemoryHTTPClient(fail_on_points=True)
     fake_openai = FakeMemoryClient([0.9, 0.8])
 
-    monkeypatch.setattr(memory, "_get_client", lambda: fake_openai)
+    monkeypatch.setattr(retrieval, "_get_client", lambda: fake_openai)
     monkeypatch.setattr(memory.httpx, "AsyncClient", lambda *args, **kwargs: client)
     monkeypatch.setattr(memory, "_qdrant_url", lambda: "http://qdrant.test")
     monkeypatch.setattr(memory, "_user_id", lambda: "user-123")
@@ -286,3 +287,26 @@ async def test_knowledge_search_ask_and_list_branches(monkeypatch):
     assert "2 note(s) indexed:" in listed
     assert "📄 Note A" in listed
     assert "📄 Note B" in listed
+
+
+def test_same_fact_gets_same_point_id_so_it_overwrites():
+    assert memory._point_id("The user likes jazz") == memory._point_id("  the user likes JAZZ ")
+    assert memory._point_id("The user likes jazz") != memory._point_id("The user likes rock")
+
+
+@pytest.mark.asyncio
+async def test_sync_local_memories_moves_successes_and_keeps_failures(temp_home, monkeypatch):
+    path = temp_home / ".jarvis" / "memories.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([{"content": "The user likes tea", "category": "preference"},
+                                {"content": "The user lives in Montpellier", "category": "identity"}]))
+
+    async def fake_remember(content, category):
+        if "tea" in content:
+            return "✓ Remembered [preference]: tea"
+        memory._local_store(content, category)  # Qdrant still down for this one
+        return "✓ Saved locally [identity]"
+
+    monkeypatch.setattr(memory, "memory_remember", fake_remember)
+    assert await memory.sync_local_memories() == 1
+    assert [m["content"] for m in json.loads(path.read_text())] == ["The user lives in Montpellier"]

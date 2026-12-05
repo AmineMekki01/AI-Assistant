@@ -26,6 +26,40 @@ INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 
 
+MIC_RATE = 16000  # native mic loop, speaker verification and Whisper fallback use this
+REALTIME_INPUT_RATE = 24000  # the Realtime API rejects anything lower
+
+
+def upsample_pcm16(pcm16: bytes, src_rate: int = MIC_RATE, dst_rate: int = REALTIME_INPUT_RATE) -> bytes:
+    """Linear-interpolation resample of mono PCM16.
+    ponytail: per-chunk, no filter; inaudible for speech recognition."""
+    import numpy as np
+
+    samples = np.frombuffer(pcm16, dtype=np.int16)
+    if samples.size == 0 or src_rate == dst_rate:
+        return pcm16
+    n_out = int(round(samples.size * dst_rate / src_rate))
+    x_out = np.linspace(0, samples.size - 1, n_out)
+    return np.interp(x_out, np.arange(samples.size), samples).astype(np.int16).tobytes()
+
+
+def semantic_turns_enabled() -> bool:
+    """Let OpenAI's semantic VAD decide when the user finished speaking (default on)."""
+    return os.getenv("JARVIS_SEMANTIC_TURNS", "true").lower() != "false"
+
+
+def _turn_detection_config() -> dict[str, Any]:
+    # We never want the voice layer to answer or barge in on its own: the
+    # orchestrator owns replies, and speak() responses must not be cancelled.
+    if semantic_turns_enabled():
+        # "low" waits longer on unfinished phrases ("remind me ...").
+        eagerness = os.getenv("JARVIS_TURN_EAGERNESS", "low")
+        base: dict[str, Any] = {"type": "semantic_vad", "eagerness": eagerness}
+    else:
+        base = {"type": "server_vad"}
+    return {**base, "create_response": False, "interrupt_response": False}
+
+
 def _realtime_url() -> str:
     from .config import get_settings
     model = get_settings().openai_realtime_model
@@ -94,17 +128,17 @@ def _fetch_memory_primer(limit: int = 8) -> str:
     Uses sync ``httpx`` so it's safe to call from within an async ``configure()``
     path. Falls back to the local JSON file if Qdrant is down.
     """
-    import os as _os
-    qdrant_url = _os.getenv("QDRANT_URL", "http://localhost:6333")
-    collection = _os.getenv("QDRANT_MEMORY_COLLECTION", "long_term_memory")
-    user_id = _os.getenv("JARVIS_USER_ID", "user")
+    from ..memory.retrieval import MEMORY_COLLECTION as collection, _qdrant_url, _user_id
+
+    qdrant_url, user_id = _qdrant_url(), _user_id()
     try:
         import httpx as _httpx
         with _httpx.Client(timeout=4.0) as http:
             resp = http.post(
                 f"{qdrant_url}/collections/{collection}/points/scroll",
                 json={
-                    "limit": max(1, min(int(limit), 50)),
+                    # scroll order is by id, not time: fetch a batch, newest `limit` kept below
+                    "limit": 500,
                     "with_payload": True,
                     "with_vector": False,
                     "filter": {"must": [{"key": "user_id", "match": {"value": user_id}}]},
@@ -273,11 +307,34 @@ for detail.
     for volume.
   • Obsidian: Use `knowledge_ask` for grounded answers from the user's vault,
     `knowledge_search` for raw matches.
+  • Reminders & timers: "remind me TO do X at/in ...", "set a timer for 10
+    minutes", "wake me at 7" -> `reminder_create` (relative -> delay_minutes,
+    clock time -> `at` from the current local time). If no time was given, ask
+    when. Use `reminder_list`, `reminder_cancel`, `reminder_snooze` ("snooze
+    that" right after a reminder fires). Confirm in one short sentence with the
+    time. ("remind me WHO/WHAT ..." is a memory question, not a reminder.)
+  • People: when the user names someone to email/call ("email Marie", "send it
+    to my mom"), call `contacts_search` for their address. For relations ("my
+    mom", "my boss") call `memory_recall` first to learn the name, then search.
+    If several contacts match, ask which one.
+  • Shortcuts (home, Focus, Notes, Messages, anything automated): for requests
+    no other tool covers ("turn off the lights", "start focus mode", "take a
+    break"), call `shortcuts_list`, pick the shortcut whose name fits (names
+    may be French), then `shortcuts_run`. If none fits, say so and suggest the
+    user creates one in the Shortcuts app.
+  • Files: "find my invoice from March" -> `files_search`, then `files_read`
+    to answer from the content. Read paths aloud only if asked.
+  • Screen & clipboard: "what's on my screen", "what does this error say" ->
+    `screen_describe` with the user's question. "what did I copy" ->
+    `clipboard_get`; "copy that for me" -> `clipboard_set`.
+  • External services (tools named `mcp_<service>_...`): use them like any
+    other tool for that service. Reading is fine; before anything that
+    creates, sends, edits or deletes, say what you will do and get a yes.
   • Memory (hybrid):
-    - STORING: When the user states a DURABLE fact about themselves
-      (preference, relationship, goal, schedule, identity), acknowledge it and
-      silently call `memory_remember` with the appropriate category. Do NOT
-      remember transient or one-off info (today's weather, a single task).
+    - STORING: Facts the user mentions in passing are saved automatically
+      after each turn - do not call `memory_remember` for those. Call it only
+      when the user explicitly asks ("remember that ...", "don't forget my
+      ..."), then confirm briefly.
     - RECALLING: When the user asks anything self-referential - "what do you
       know about me", "who am I", "tell me about myself", "what are my
       preferences", "remind me who X is" - ALWAYS call `memory_recall` FIRST
@@ -389,6 +446,8 @@ class RealtimeSession:
         self.on_status = on_status
         self.on_speaking = on_speaking
         self.on_mail_draft = on_mail_draft
+        # Called when the server commits the input buffer (= user turn ended).
+        self.on_turn_end: Optional[Callable[[], None]] = None
         load_all_capabilities()
         self.tools = REGISTRY.as_openai_tool_list()
         self._reconnect_lock: Optional[asyncio.Lock] = None
@@ -411,6 +470,10 @@ class RealtimeSession:
         self._speak_active: bool = False
         self._input_buffer_committed: bool = False
         self._auto_response_pending: bool = False
+        self.last_committed_item_id: str = ""
+        # item_id -> transcript of the user's audio; collected by main.py after speaker verification
+        self._input_transcripts: dict[str, str] = {}
+        self._input_transcript_events: dict[str, asyncio.Event] = {}
 
     def reset_turn(self) -> None:
         """Reset the assistant turn state without touching the socket."""
@@ -494,7 +557,7 @@ class RealtimeSession:
         transcription_prompt = _transcription_prompt(user_name)
 
         input_audio_transcription: dict[str, Any] = {
-            "model": "whisper-1",
+            "model": os.getenv("JARVIS_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe"),
             "language": "en",
         }
         if transcription_prompt:
@@ -509,9 +572,10 @@ class RealtimeSession:
                 "input": {
                     "format": {
                         "type": "audio/pcm",
-                        "rate": 16000,
+                        "rate": REALTIME_INPUT_RATE,  # GA API minimum; mic audio is upsampled
                     },
                     "transcription": input_audio_transcription,
+                    "turn_detection": _turn_detection_config(),
                 },
                 "output": {
                     "format": {
@@ -522,9 +586,7 @@ class RealtimeSession:
                     "speed": 1,
                 },
             },
-            "turn_detection": None,
             "tool_choice": "none",
-            "temperature": 0.6,
         }
         return {
             "type": "session.update",
@@ -571,7 +633,14 @@ class RealtimeSession:
             return json.dumps(output_data, ensure_ascii=False, default=str)
         return str(output_data)
 
-    async def speak(self, text: str, *, await_completion: bool = True, timeout: float = 90.0) -> None:
+    async def speak(
+        self,
+        text: str,
+        *,
+        await_completion: bool = True,
+        timeout: float = 90.0,
+        emit_transcript: bool = True,
+    ) -> None:
         """Read finished text aloud in the single JARVIS voice.
 
         This is the ONLY way the assistant produces speech. The orchestrator
@@ -593,7 +662,7 @@ class RealtimeSession:
             self._speak_lock = asyncio.Lock()
 
         async with self._speak_lock:
-            if self.on_transcript:
+            if emit_transcript and self.on_transcript:
                 try:
                     self.on_transcript("assistant", text)
                 except Exception as e:
@@ -728,8 +797,14 @@ class RealtimeSession:
             item_id = data.get("item_id", "?")
             log.info(f"📝 input_audio_buffer.committed | item_id={item_id}")
             self._input_buffer_committed = True
+            self.last_committed_item_id = item_id
             if self._commit_ack_event is not None:
                 self._commit_ack_event.set()
+            if self.on_turn_end:
+                try:
+                    self.on_turn_end()
+                except Exception as e:
+                    log.debug("on_turn_end_failed", error=str(e))
             return
 
         if evt_type == "input_audio_buffer.speech_started":
@@ -748,8 +823,6 @@ class RealtimeSession:
         log.info("🎤 USER_SAID", text=transcript)
         if self.on_transcript:
             self.on_transcript("user", transcript)
-        if os.getenv("MEMORY_AUTO_EXTRACT", "true").lower() == "true":
-            asyncio.create_task(self._extract_and_maybe_store_memory(transcript))
 
     def _cancel_auto_response_if_pending(self) -> None:
         if self._auto_response_pending:
@@ -770,21 +843,25 @@ class RealtimeSession:
             transcript = ""
             for part in item.get("content") or []:
                 if isinstance(part, dict):
+                    # Typed text only: spoken audio is transcribed separately and
+                    # handed to main.py after speaker verification (wait_input_transcript).
                     if part.get("type") == "input_text":
                         transcript = part.get("text", "")
                         break
-                    elif part.get("type") == "input_audio":
-                        transcript = part.get("transcript", "")
-                        if transcript:
-                            break
             if transcript:
                 self._emit_user_transcript(transcript)
                 self._cancel_auto_response_if_pending()
 
     def _handle_transcript_event(self, evt_type: str, data: dict[str, Any]) -> None:
-        if evt_type == "conversation.item.input_audio_transcription.completed":
-            transcript = data.get("transcript", "")
-            self._emit_user_transcript(transcript)
+        if evt_type in (
+            "conversation.item.input_audio_transcription.completed",
+            "conversation.item.input_audio_transcription.failed",
+        ):
+            item_id = data.get("item_id", "")
+            transcript = (data.get("transcript") or "").strip()
+            log.info("🎤 realtime transcript", item_id=item_id, text=transcript, failed=evt_type.endswith("failed"))
+            self._input_transcripts[item_id] = transcript
+            self._input_transcript_event(item_id).set()
             self._cancel_auto_response_if_pending()
             return
 
@@ -927,46 +1004,24 @@ class RealtimeSession:
 
         log.info("tool_result", name=name, result=output[:200])
 
-    async def _extract_and_maybe_store_memory(self, transcript: str) -> None:
-        """Extract durable facts from user utterance and optionally store them.
+    def _input_transcript_event(self, item_id: str) -> asyncio.Event:
+        if item_id not in self._input_transcript_events:
+            if len(self._input_transcript_events) > 50:  # drop old (rejected/unused) entries
+                self._input_transcript_events.clear()
+                self._input_transcripts.clear()
+            self._input_transcript_events[item_id] = asyncio.Event()
+        return self._input_transcript_events[item_id]
 
-        Runs asynchronously so it doesn't block the voice response.
-        High-confidence extractions are stored silently.
-        Medium-confidence extractions are queued for confirmation.
-        """
+    async def wait_input_transcript(self, item_id: str, timeout: float = 4.0) -> Optional[str]:
+        """Realtime's transcript of a committed audio item, or None if it doesn't arrive in time."""
+        if not item_id:
+            return None
         try:
-            from ..memory.extractor import extract_memory_candidates
-            from ..tools.memory import memory_remember
-
-            candidates = await extract_memory_candidates(transcript, use_llm=False)
-
-            if not candidates:
-                return
-
-            high_confidence_threshold = float(os.getenv("MEMORY_EXTRACT_THRESHOLD", "0.85"))
-            auto_confirm_threshold = float(os.getenv("MEMORY_AUTO_CONFIRM_THRESHOLD", "0.92"))
-
-            for candidate in candidates:
-                if candidate.confidence >= auto_confirm_threshold:
-                    result = await memory_remember(candidate.content, candidate.category)
-                    log.info(
-                        "memory.auto_stored",
-                        category=candidate.category,
-                        content_preview=candidate.content[:50],
-                        confidence=candidate.confidence,
-                    )
-                elif candidate.confidence >= high_confidence_threshold:
-                    log.info(
-                        "memory.candidate_queued",
-                        category=candidate.category,
-                        content_preview=candidate.content[:50],
-                        confidence=candidate.confidence,
-                        source=candidate.source,
-                    )
-
-
-        except Exception as e:
-            log.debug("memory.extraction_failed", error=str(e), transcript_preview=transcript[:50])
+            await asyncio.wait_for(self._input_transcript_event(item_id).wait(), timeout)
+        except asyncio.TimeoutError:
+            return None
+        self._input_transcript_events.pop(item_id, None)
+        return self._input_transcripts.pop(item_id, None)
 
     def _ws_alive(self) -> bool:
         return bool(self.ws) and self.ws.close_code is None
@@ -1074,7 +1129,7 @@ class RealtimeSession:
                 return
 
         try:
-            audio_b64 = base64.b64encode(pcm16_bytes).decode("ascii")
+            audio_b64 = base64.b64encode(upsample_pcm16(pcm16_bytes)).decode("ascii")
             if chunk_num <= 3:
                 log.info(f"🎵 Sending audio chunk #{chunk_num}: {chunk_len} bytes -> {len(audio_b64)} chars")
                 log.info(f"🔌 WebSocket state: open={self.ws.state.name if hasattr(self.ws, 'state') else 'unknown'}, close_code={self.ws.close_code}")

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, List
+import re
+from datetime import datetime
+from typing import Any, List, Tuple
 
 from ..runtime import action
 from ..services import apple_calendar as apple_svc
@@ -32,6 +34,23 @@ def _format_multi(results: list) -> str:
         lines.append(f"── {label} ──")
         lines.append(text or "(no results)")
     return "\n\n".join(lines)
+
+
+# Both services print events as "  • Fri Nov 28, 2026 03:00 PM -> ... | Title @ loc".
+_EVENT_LINE = re.compile(r"•\s+(\w{3} \w{3} \d{2}, \d{4} \d{2}:\d{2} [AP]M).*?\|\s*(.+?)(?:\s+@\s.*)?$")
+
+
+def parse_event_starts(raw: str) -> List[Tuple[datetime, str]]:
+    """(local start, title) for every timed event line in calendar_list output.
+    All-day events have no clock time and are skipped."""
+    events = []
+    for line in (raw or "").splitlines():
+        m = _EVENT_LINE.search(line)
+        if m:
+            # ponytail: times are printed without offset; assumed local (true for a personal calendar).
+            start = datetime.strptime(m.group(1), "%a %b %d, %Y %I:%M %p").astimezone()
+            events.append((start, m.group(2).strip()))
+    return events
 
 
 def _indent(text: str, spaces: int = 4) -> str:

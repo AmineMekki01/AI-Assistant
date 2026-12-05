@@ -49,6 +49,15 @@ class FakeFuture:
         self.result_calls.append(timeout)
         return self.result_value
 
+    def add_done_callback(self, callback):
+        callback(self)
+
+    def cancelled(self):
+        return False
+
+    def exception(self):
+        return None
+
 
 class FakeSession:
     last_instance = None
@@ -62,6 +71,7 @@ class FakeSession:
         self.appended_audio = []
         self.commits = 0
         self.interrupts = 0
+        self._commit_ack_event = None
         FakeSession.last_instance = self
 
     async def connect(self):
@@ -337,7 +347,7 @@ async def test_main_app_session_wiring_and_shutdown(monkeypatch):
     assert created_sessions[0].configure_called is True
     assert bridge.status_calls[0] == ("connected", "J.A.R.V.I.S. SYSTEM ONLINE")
     assert bridge.status_calls[-1] == ("error", "stop loop")
-    assert len(scheduled_tasks) == 1
+    assert [c.__name__ for c in scheduled_tasks] == ["fake_ensure_loaded", "_reminder_loop", "_calendar_alert_loop", "_session_summary_loop", "_sync_local_memories", "run_mcp_servers"]
 
     future_calls = []
 
@@ -396,10 +406,10 @@ async def test_main_routes_user_transcript_through_orchestrator(monkeypatch):
     status_calls = []
     scheduled_tasks = []
 
-    async def fake_speak(text: str, *, await_completion: bool = True, timeout: float = 90.0) -> None:
+    async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_orchestrator_handle(text, *, context="", on_event=None):
+    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None):
         return f"Orchestrator reply to: {text}"
 
     def fake_run_coroutine_threadsafe(coro, loop):
@@ -434,6 +444,60 @@ async def test_main_routes_user_transcript_through_orchestrator(monkeypatch):
     ]
     assert app._orchestrator_turn_in_progress is False
 
+
+
+@pytest.mark.asyncio
+async def test_main_streams_sentences_and_queues_overlapping_transcript(monkeypatch):
+    main = importlib.import_module("main")
+
+    app = main.JarvisWebSocketApp()
+    spoken = []
+    handled = []
+    scheduled_tasks = []
+    release_first = asyncio.Event()
+
+    async def fake_speak(text: str, **_kwargs) -> None:
+        spoken.append(text)
+
+    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None):
+        handled.append(text)
+        on_sentence("First sentence.")
+        if len(handled) == 1:
+            await release_first.wait()
+        on_sentence("Second.")
+        return "First sentence. Second."
+
+    def fake_run_coroutine_threadsafe(coro, loop):
+        task = asyncio.create_task(coro)
+        scheduled_tasks.append(task)
+        return SimpleNamespace(add_done_callback=lambda callback: task.add_done_callback(callback))
+
+    monkeypatch.setattr(main.asyncio, "run_coroutine_threadsafe", fake_run_coroutine_threadsafe)
+    app.session = SimpleNamespace(speak=fake_speak)
+    app.event_loop = object()
+    app.bridge = SimpleNamespace(
+        send_status=lambda state, message: None,
+        send_transcript=lambda role, text: None,
+        send_mail_draft=lambda draft: None,
+    )
+    monkeypatch.setattr(app.orchestrator, "handle", fake_orchestrator_handle)
+
+    app._on_transcript("user", "one")
+    while not spoken:  # JARVIS has started answering "one"
+        await asyncio.sleep(0)
+    app._on_transcript("user", "two")  # arrives mid-turn after speech -> queued, not dropped
+    app._on_transcript("user", "three")  # only the latest queued one survives
+    release_first.set()
+    while len(scheduled_tasks) < 2 or not all(t.done() for t in scheduled_tasks):
+        await asyncio.sleep(0)
+
+    assert handled == ["one", "three"]
+    # Turn 1: first sentence spoken while the turn was still running.
+    # Turn 2: both sentences arrived before playback, so they batch into one chunk.
+    # Nothing is spoken a second time from the final reply.
+    assert spoken == ["First sentence.", "Second.", "First sentence. Second."]
+    await asyncio.sleep(0)  # let the done-callback release the turn flag
+    assert app._orchestrator_turn_in_progress is False
 
 @pytest.mark.asyncio
 async def test_main_activation_sequence_plays_sound_and_reads_summary(monkeypatch):
@@ -770,3 +834,176 @@ def test_main_startup_warms_speaker_verifier_cache(monkeypatch):
     app._start_speaker_verifier_warmup()
 
     assert preload_calls == [True]
+
+
+def test_speech_streak_tolerates_soft_frames():
+    main = importlib.import_module("main")
+    upd = main.JarvisWebSocketApp._update_speech_streak
+    streak = 0
+    # confident, soft (in-between), confident -> reaches 2 without resetting
+    for prob in (0.9, 0.45, 0.8):
+        streak = upd(streak, prob)
+    assert streak == 2
+    # clear non-speech decays one step, never below zero
+    assert upd(2, 0.05) == 1
+    assert upd(0, 0.05) == 0
+
+
+def test_live_streamed_turn_commit_does_not_resend_audio(monkeypatch):
+    main = importlib.import_module("main")
+
+    app = main.JarvisWebSocketApp()
+    app.session = FakeSession()
+    app.event_loop = object()
+    app.bridge = SimpleNamespace(set_recording_state=lambda flag: None)
+    app._recording_audio_buffer = [b"chunk-1", b"chunk-2"]
+    app._audio_chunk_count = 2
+    app._speaker_verifier = None
+    app._live_streamed_turn = True
+    app._server_turn_ended.set()
+
+    def fake_run_coroutine_threadsafe(coro, loop):
+        asyncio.run(coro)
+        return FakeFuture()
+
+    monkeypatch.setattr(main.asyncio, "run_coroutine_threadsafe", fake_run_coroutine_threadsafe)
+    monkeypatch.setattr(main.time, "sleep", lambda seconds: pytest.fail("no wait needed"))
+    monkeypatch.setattr(app, "_get_speaker_verifier", lambda: None)
+
+    app._on_commit_audio()
+
+    assert app.session.appended_audio == []  # already streamed live
+    assert app.session.commits == 1
+    assert app._live_streamed_turn is False
+
+
+@pytest.mark.asyncio
+async def test_continuation_before_reply_merges_into_one_turn(monkeypatch):
+    main = importlib.import_module("main")
+
+    app = main.JarvisWebSocketApp()
+    handled = []
+    spoken = []
+    scheduled = []
+    first_started = asyncio.Event()
+
+    async def fake_speak(text: str, **_kwargs) -> None:
+        spoken.append(text)
+
+    async def fake_handle(text, *, context="", on_event=None, on_sentence=None):
+        handled.append(text)
+        if len(handled) == 1:
+            first_started.set()
+            await asyncio.sleep(10)  # still thinking when the user continues
+        on_sentence("Reminder set.")
+        return "Reminder set."
+
+    def fake_run_coroutine_threadsafe(coro, loop):
+        task = asyncio.create_task(coro)
+        scheduled.append(task)
+        return task  # asyncio.Task has cancel() and add_done_callback()
+
+    monkeypatch.setattr(main.asyncio, "run_coroutine_threadsafe", fake_run_coroutine_threadsafe)
+    app.session = SimpleNamespace(speak=fake_speak)
+    app.event_loop = object()
+    app.bridge = SimpleNamespace(
+        send_status=lambda state, message: None,
+        send_transcript=lambda role, text: None,
+        send_mail_draft=lambda draft: None,
+    )
+    monkeypatch.setattr(app.orchestrator, "handle", fake_handle)
+
+    app._on_transcript("user", "remind me")
+    await first_started.wait()
+    app._on_transcript("user", "to call my mom")
+    while len(scheduled) < 2 or not scheduled[-1].done():
+        await asyncio.sleep(0)
+
+    assert handled == ["remind me", "remind me to call my mom"]
+    assert scheduled[0].cancelled()
+    assert spoken == ["Reminder set."]
+
+
+@pytest.mark.asyncio
+async def test_reply_is_held_while_user_keeps_talking_then_merged(monkeypatch):
+    """Real-world timing: JARVIS has its answer to "remind me" ready while the
+    user is still saying "to call my mom". It must not speak; the continuation
+    merges and only the merged answer is spoken."""
+    main = importlib.import_module("main")
+
+    app = main.JarvisWebSocketApp()
+    handled, spoken, scheduled = [], [], []
+
+    async def fake_speak(text: str, **_kwargs) -> None:
+        spoken.append(text)
+
+    async def fake_handle(text, *, context="", on_event=None, on_sentence=None):
+        handled.append(text)
+        reply = "What should I remind you of?" if len(handled) == 1 else "Reminder set to call your mom."
+        on_sentence(reply)
+        return reply
+
+    def fake_run_coroutine_threadsafe(coro, loop):
+        task = asyncio.create_task(coro)
+        scheduled.append(task)
+        return task
+
+    monkeypatch.setattr(main.asyncio, "run_coroutine_threadsafe", fake_run_coroutine_threadsafe)
+    app.session = SimpleNamespace(speak=fake_speak)
+    app.event_loop = object()
+    app.bridge = SimpleNamespace(
+        send_status=lambda state, message: None,
+        send_transcript=lambda role, text: None,
+        send_mail_draft=lambda draft: None,
+    )
+    monkeypatch.setattr(app.orchestrator, "handle", fake_handle)
+
+    app._on_transcript("user", "remind me")
+    app._native_voice_armed = True  # user already speaking again
+    for _ in range(10):
+        await asyncio.sleep(0.01)
+    assert spoken == []  # held, not talking over the user
+
+    app._native_voice_armed = False
+    app._transcriptions_pending = 1  # their words are being transcribed
+    await asyncio.sleep(0.1)
+    assert spoken == []
+
+    app._transcriptions_pending = 0
+    app._on_transcript("user", "to call my mom")
+    while len(scheduled) < 2 or not scheduled[-1].done():
+        await asyncio.sleep(0.01)
+
+    assert handled == ["remind me", "remind me to call my mom"]
+    assert spoken == ["Reminder set to call your mom."]
+
+
+def test_owner_is_speaking_needs_enough_audio_and_the_enrolled_voice():
+    from app.core import voice_listener as vl
+
+    frames = [b"\x00\x00" * 1280] * vl.BARGE_IN_MIN_FRAMES
+    owner = SimpleNamespace(verify_audio=lambda audio: SimpleNamespace(active=True, allowed=True))
+    echo = SimpleNamespace(verify_audio=lambda audio: SimpleNamespace(active=True, allowed=False))
+    assert vl.owner_is_speaking(owner, frames) is True
+    assert vl.owner_is_speaking(echo, frames) is False  # JARVIS's own voice scores ~0
+    assert vl.owner_is_speaking(owner, frames[:3]) is False  # too little audio to judge
+    assert vl.owner_is_speaking(None, frames) is False
+
+
+def test_barge_in_stops_voice_and_cancels_reply():
+    main = importlib.import_module("main")
+
+    app = main.JarvisWebSocketApp()
+    speaking = []
+    app.bridge = SimpleNamespace(set_speaking_state=lambda flag: speaking.append(flag), is_speaking=True)
+    app.audio_queue.put(b"queued reply audio")
+    cancelled = []
+    app._current_turn_future = SimpleNamespace(cancel=lambda: cancelled.append(True))
+    app._jarvis_last_output_at = 123.0
+
+    app._barge_in()
+
+    assert app.audio_queue.empty()
+    assert cancelled == [True]
+    assert speaking[-1] is False
+    assert app._jarvis_last_output_at == 0.0 and app._native_mic_resume_at == 0.0
