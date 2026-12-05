@@ -24,9 +24,10 @@ from ..core.shell import run_subprocess as _run_subprocess, run_osascript as _ru
 async def computer_open_app(name: str) -> str:
     if not name:
         return "Error: app name required"
-    proc = await _run_osascript(f'tell application "{name}" to activate')
+    # The name is passed as an argument, never pasted into a script.
+    proc = await _run_subprocess(["open", "-a", name])
     if proc.returncode != 0:
-        await _run_subprocess(["open", "-a", name])
+        return f"Error: could not open {name}: {(proc.stderr or '').strip()}"
     return f"Opened {name}"
 
 

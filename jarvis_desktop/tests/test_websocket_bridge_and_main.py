@@ -409,7 +409,7 @@ async def test_main_routes_user_transcript_through_orchestrator(monkeypatch):
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         return f"Orchestrator reply to: {text}"
 
     def fake_run_coroutine_threadsafe(coro, loop):
@@ -459,7 +459,7 @@ async def test_main_streams_sentences_and_queues_overlapping_transcript(monkeypa
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_orchestrator_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         handled.append(text)
         on_sentence("First sentence.")
         if len(handled) == 1:
@@ -659,9 +659,11 @@ def test_main_speaker_verification_rejects_non_enrolled_voice(monkeypatch):
     )
 
     monkeypatch.setattr(main.time, "sleep", lambda seconds: None)
+    app._native_listening_window_until = 1234.0
 
     app._on_commit_audio()
 
+    assert app._native_listening_window_until == 1234.0  # a stranger's voice does not renew the window
     assert app.session.commits == 0
     assert app._recording_audio_buffer == []
     assert app._native_voice_armed is False
@@ -890,7 +892,7 @@ async def test_continuation_before_reply_merges_into_one_turn(monkeypatch):
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         handled.append(text)
         if len(handled) == 1:
             first_started.set()
@@ -937,7 +939,7 @@ async def test_reply_is_held_while_user_keeps_talking_then_merged(monkeypatch):
     async def fake_speak(text: str, **_kwargs) -> None:
         spoken.append(text)
 
-    async def fake_handle(text, *, context="", on_event=None, on_sentence=None):
+    async def fake_handle(text, *, context="", on_event=None, on_sentence=None, announce_tools=None):
         handled.append(text)
         reply = "What should I remind you of?" if len(handled) == 1 else "Reminder set to call your mom."
         on_sentence(reply)
@@ -1007,3 +1009,20 @@ def test_barge_in_stops_voice_and_cancels_reply():
     assert cancelled == [True]
     assert speaking[-1] is False
     assert app._jarvis_last_output_at == 0.0 and app._native_mic_resume_at == 0.0
+
+
+@pytest.mark.asyncio
+async def test_activation_summary_falls_back_to_text_when_the_briefing_agent_fails(monkeypatch):
+    main = importlib.import_module("main")
+    app = main.JarvisWebSocketApp()
+
+    async def failing_call(name, args):
+        return {"ok": False, "error": "boom"}
+
+    async def fallback():
+        return "Connections are online."
+
+    monkeypatch.setattr(main.REGISTRY, "call", failing_call)
+    monkeypatch.setattr(app, "_build_activation_summary_fallback", fallback)
+
+    assert await app._build_activation_summary() == "Connections are online."

@@ -376,7 +376,8 @@ async def test_oauth_callback_reports_exchange_failure(temp_home, monkeypatch):
     session = FakeOAuthSession(FakeOAuthResponse(400, text="invalid_grant"))
     monkeypatch.setattr(aiohttp, "ClientSession", lambda: session)
 
-    response = await google.handle_oauth_callback(FakeRequest(query={"code": "abc", "state": "s"}))
+    state = json.loads((await google.handle_google_auth_state(FakeRequest())).text)["state"]
+    response = await google.handle_oauth_callback(FakeRequest(query={"code": "abc", "state": state}))
     assert response.status == 400
     assert json.loads(response.text)["error"] == "Token exchange failed"
     assert session.calls[0]["url"] == "https://oauth2.googleapis.com/token"
@@ -405,14 +406,30 @@ async def test_oauth_callback_saves_tokens_and_redirects(temp_home, monkeypatch)
     )
     monkeypatch.setattr(aiohttp, "ClientSession", lambda: session)
 
+    state = json.loads((await google.handle_google_auth_state(FakeRequest())).text)["state"]
     with pytest.raises(web.HTTPFound) as exc:
-        await google.handle_oauth_callback(FakeRequest(query={"code": "abc", "state": "s"}))
+        await google.handle_oauth_callback(FakeRequest(query={"code": "abc", "state": state}))
 
     assert exc.value.location == "/auth/success"
     saved = json.loads(token_file.read_text())
     assert saved["token"] == "access-123"
     assert saved["refresh_token"] == "refresh-123"
     assert session.calls[0]["data"]["grant_type"] == "authorization_code"
+
+
+@pytest.mark.asyncio
+async def test_oauth_callback_refuses_unknown_missing_and_reused_state(temp_home, monkeypatch):
+    token_file = temp_home / ".jarvis" / "google_token.json"
+    monkeypatch.setattr(google, "token_path", lambda: token_file)
+    exchanged = []
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda: exchanged.append(1))
+
+    state = json.loads((await google.handle_google_auth_state(FakeRequest())).text)["state"]
+    assert google._state_is_ours(state) is True  # first use
+    for query in ({"code": "abc"}, {"code": "abc", "state": "made-up"}, {"code": "abc", "state": state}):
+        response = await google.handle_oauth_callback(FakeRequest(query=query))
+        assert response.status == 400
+    assert exchanged == [] and not token_file.exists()  # Google never contacted, nothing saved
 
 
 @pytest.mark.asyncio

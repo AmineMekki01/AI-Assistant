@@ -5,6 +5,7 @@ import asyncio
 import json
 from datetime import datetime
 import os
+import random
 import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -15,7 +16,9 @@ from .registry import REGISTRY
 log = StructuredLog(__name__)
 
 
-_DEFAULT_EXCLUDED_TOOLS = {"delegate_to_startup_briefing"}
+# get_time / get_date: the clock is already in every turn's prompt, and asking for it
+# through a tool costs a second model round (~3 s of silence for "what time is it").
+_DEFAULT_EXCLUDED_TOOLS = {"delegate_to_startup_briefing", "get_time", "get_date"}
 
 
 EventCallback = Callable[[str, Dict[str, Any]], None]
@@ -23,6 +26,29 @@ SentenceCallback = Callable[[str], None]
 
 # ponytail: naive splitter, "Mr. Smith" splits early. Fine for speech pacing.
 _SENTENCE_END = re.compile(r"[.!?…](?=\s)")
+
+
+# Spoken at once when a slow tool starts and the model said nothing itself, so the
+# user never waits in silence. Matched by tool-name prefix; fast tools have no entry.
+_WORKING_LINES: Dict[str, tuple[str, ...]] = {
+    "web_search": ("Let me look that up.", "One moment, I'll check.", "Looking into it now."),
+    "delegate_to_research": ("Let me look into that.", "One moment, I'll dig into it."),
+    "delegate_to_": ("One moment while I pull that together.", "Give me a moment."),
+    "calendar_list": ("Checking your calendar.", "Let me look at your calendar."),
+    "mail_list": ("Checking your mail.", "Let me look through your inbox."),
+    "mail_search": ("Searching your mail.", "Let me look through your inbox."),
+    "files_": ("Let me take a look.", "One moment."),
+    "knowledge_": ("Let me check your notes.", "One moment."),
+    "screen_describe": ("Let me take a look.",),
+}
+
+
+def _working_line(tool_names: List[str]) -> str:
+    for name in tool_names:
+        for prefix, lines in _WORKING_LINES.items():
+            if name.startswith(prefix):
+                return random.choice(lines)
+    return ""
 
 
 class Orchestrator:
@@ -67,8 +93,12 @@ class Orchestrator:
         context: str = "",
         on_event: Optional[EventCallback] = None,
         on_sentence: Optional[SentenceCallback] = None,
+        announce_tools: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Plan + act on one user utterance and return the spoken reply text.
+
+        ``announce_tools`` is asked when a tool is about to run: False means the
+        user has already heard an acknowledgement, so no "let me check" is added.
 
         ``on_sentence`` receives each complete sentence of the final answer as
         it streams, so the voice layer can start speaking before the reply is
@@ -94,7 +124,10 @@ class Orchestrator:
             now = datetime.now().astimezone()
             messages.append({
                 "role": "system",
-                "content": f"Current local time: {now.strftime('%A %Y-%m-%dT%H:%M%z')}",
+                "content": (
+                    f"Current local time: {now.strftime('%A %Y-%m-%dT%H:%M%z')}. "
+                    "Answer time and date questions from this."
+                ),
             })
             if context:
                 messages.append({"role": "system", "content": f"Context: {context}"})
@@ -106,7 +139,8 @@ class Orchestrator:
             log.info("orchestrator.turn.start", task_preview=_preview(user_text))
 
             final_text = await self._run_tool_loop(
-                client, messages, tool_schemas, tools_called, on_event, on_sentence
+                client, messages, tool_schemas, tools_called, on_event, on_sentence,
+                announce_tools or (lambda: True),
             )
 
             duration = round(time.perf_counter() - t0, 3)
@@ -129,12 +163,22 @@ class Orchestrator:
         tools_called: List[str],
         on_event: Optional[EventCallback],
         on_sentence: Optional[SentenceCallback] = None,
+        announce_tools: Callable[[], bool] = lambda: True,
     ) -> str:
+        spoken = 0
+        emit = on_sentence
+        if emit is not None:
+            def on_sentence(sentence: str) -> None:  # counts what the user has heard this turn
+                nonlocal spoken
+                spoken += 1
+                emit(sentence)
+
         for iteration in range(self.max_iterations):
             try:
                 content, tool_calls = await self._stream_completion(
                     client,
                     on_sentence,
+                    announce_tools,
                     model=self._model_for(iteration),
                     messages=messages,
                     tools=tool_schemas or None,
@@ -160,6 +204,10 @@ class Orchestrator:
                 return content.strip() or "I'm not sure how to help with that."
 
             tools_called.extend(tc["name"] for tc in tool_calls)
+            if on_sentence and not spoken and announce_tools():
+                line = _working_line([tc["name"] for tc in tool_calls])
+                if line:
+                    on_sentence(line)
             results = await asyncio.gather(
                 *(self._execute_tool_call(tc, on_event) for tc in tool_calls)
             )
@@ -182,6 +230,7 @@ class Orchestrator:
             content, _ = await self._stream_completion(
                 client,
                 on_sentence,
+                announce_tools,
                 model=self._model_for(self.max_iterations),
                 messages=messages,
                 tool_choice="none",
@@ -192,14 +241,22 @@ class Orchestrator:
             return "I couldn't quite pin that down in time."
 
     async def _stream_completion(
-        self, client, on_sentence: Optional[SentenceCallback], **kwargs
+        self,
+        client,
+        on_sentence: Optional[SentenceCallback],
+        announce_tools: Callable[[], bool] = lambda: True,
+        **kwargs,
     ) -> tuple[str, List[Dict[str, str]]]:
         """Stream one completion; return (content, tool_calls).
 
-        Sentences are pushed to ``on_sentence`` only while no tool call has
-        appeared, so a tool round never gets spoken.
+        Text the model writes before a tool call ("Let me check the markets.")
+        is spoken at once, so the user hears something while the tool runs.
         """
-        stream = await client.chat.completions.create(stream=True, **kwargs)
+        # Voice needs the first word fast: no hidden reasoning pass. The GPT-5.4+/6 models
+        # also refuse function tools on this endpoint unless reasoning is off.
+        stream = await client.chat.completions.create(
+            stream=True, reasoning_effort="none", **kwargs
+        )
         content = ""
         spoken_upto = 0
         calls: Dict[int, Dict[str, str]] = {}
@@ -207,6 +264,11 @@ class Orchestrator:
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
+            if delta.tool_calls and on_sentence and not calls:
+                lead_in = content[spoken_upto:].strip()
+                spoken_upto = len(content)
+                if lead_in and announce_tools():
+                    on_sentence(lead_in)
             for tc in delta.tool_calls or []:
                 slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
                 if tc.id:
@@ -225,9 +287,10 @@ class Orchestrator:
         return content, [calls[i] for i in sorted(calls)]
 
     def _model_for(self, iteration: int) -> str:
-        """Escalate to the strong model once a turn needs a 3rd round (2+ tool rounds)."""
-        strong = os.getenv("OPENAI_ORCHESTRATOR_MODEL_STRONG")
-        if strong and iteration >= 2:
+        """Fast model picks the tools; the strong one reads their results and answers.
+        ``OPENAI_ORCHESTRATOR_MODEL_STRONG=`` (empty) keeps the fast model throughout."""
+        strong = os.getenv("OPENAI_ORCHESTRATOR_MODEL_STRONG", "gpt-6-sol")
+        if strong and iteration >= 1:
             return strong
         return self._model or _default_model()
 
@@ -377,10 +440,14 @@ You are the reasoning core. The user's speech is transcribed and given to you;
 a separate voice layer reads your final reply aloud. Therefore:
   • Write your final reply as plain spoken prose - no markdown, no bullet
     characters, no URLs, no headings.
-  • NEVER narrate that you are about to use a tool. Do not say "let me check",
-    "one moment", "I'll look that up", or "retrieving the latest data". The user
-    cannot see you working - if you announce a tool and then stop, you have
-    failed. Call the tool immediately and silently, then answer.
+  • Never leave the user in silence. When a tool takes a moment (web search,
+    mail, calendar, files, notes, research), write ONE short natural sentence
+    first, in the same message as the tool call - the way a person says "Let me
+    check the markets" before looking. Make it specific to the request and vary
+    it; never more than one sentence. The tool call MUST be in that same
+    message: announcing a tool and then stopping is a failure.
+  • For instant tools (time, date, volume, music, reminders, memory) say
+    nothing first - just call the tool and answer.
   • For anything current, public, or time-sensitive (crypto/stock prices,
     weather, news, sports, exchange rates, "latest" anything), call `web_search`
     FIRST and answer from the result. Never answer such questions from memory.
@@ -407,7 +474,7 @@ def _default_model() -> str:
     return (
         os.getenv("OPENAI_ORCHESTRATOR_MODEL")
         or os.getenv("OPENAI_AGENT_MODEL")
-        or "gpt-5.4-nano"
+        or "gpt-6-luna"
     )
 
 

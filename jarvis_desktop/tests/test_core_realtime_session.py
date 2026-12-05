@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -113,8 +114,9 @@ def test_turn_detection_never_lets_voice_layer_reply_or_interrupt(monkeypatch):
     from app.core import realtime_session as rs
 
     monkeypatch.delenv("JARVIS_SEMANTIC_TURNS", raising=False)
+    monkeypatch.delenv("JARVIS_TURN_EAGERNESS", raising=False)
     cfg = rs._turn_detection_config()
-    assert cfg == {"type": "semantic_vad", "eagerness": "low", "create_response": False, "interrupt_response": False}
+    assert cfg == {"type": "semantic_vad", "eagerness": "auto", "create_response": False, "interrupt_response": False}
 
     monkeypatch.setenv("JARVIS_SEMANTIC_TURNS", "false")
     assert rs._turn_detection_config()["type"] == "server_vad"
@@ -143,3 +145,40 @@ def test_upsample_16k_to_24k_keeps_duration_and_shape():
     expected = (np.sin(2 * np.pi * 440 * np.linspace(0, t[-1], 1920)) * 10000)
     assert np.max(np.abs(out - expected)) < 200  # same waveform, just more samples
     assert rs.upsample_pcm16(b"") == b""
+
+
+@pytest.mark.asyncio
+async def test_acknowledge_reacts_to_the_users_audio_and_plays_it_once(monkeypatch):
+    from app.core import realtime_session as rs
+
+    played = []
+    session = rs.RealtimeSession(on_audio=played.append)
+    session._response_done_event = asyncio.Event()
+    sent = []
+
+    async def run(words):
+        async def fake_send(event):
+            sent.append(event)
+            for index in (0, 1):  # the model sometimes says it twice
+                for word in words:
+                    await session._handle_pump_event({
+                        "type": "response.output_audio_transcript.delta", "output_index": index, "delta": word,
+                    })
+                await session._handle_pump_event({
+                    "type": "response.output_audio.delta", "output_index": index, "delta": "AAAA",
+                })
+            await session._handle_pump_event({"type": "response.done", "response": {"status": "completed"}})
+
+        monkeypatch.setattr(session, "send_event", fake_send)
+        played.clear()
+        session.response_buffer = ""
+        await session.acknowledge("item_1")
+
+    await run(["Hmm,", " Nvidia,", " looking."])
+    assert sent[0]["response"]["input"] == [{"type": "item_reference", "id": "item_1"}]
+    assert sent[0]["response"]["conversation"] == "none"
+    assert len(played) == 1  # second copy dropped
+    assert session.ack_spoke is True
+
+    await run(["Mm."])
+    assert session.ack_spoke is False  # a listening sound is not an announcement

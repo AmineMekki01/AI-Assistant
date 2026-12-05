@@ -1,5 +1,7 @@
 """Google OAuth handlers."""
 import os
+import secrets
+import time
 
 from aiohttp import web
 
@@ -11,6 +13,26 @@ except ImportError:
     _GOOGLE_AVAILABLE = False
 
 from ...services.google_auth import clear_google_credentials, load_google_credentials, token_path
+
+
+# OAuth "state" values handed to the UI and not yet used: value -> expiry time.
+_PENDING_STATES: dict[str, float] = {}
+_STATE_TTL_SECONDS = 600
+
+
+async def handle_google_auth_state(request):
+    """Give the UI a one-time state to put in the Google sign-in URL."""
+    now = time.time()
+    for value in [v for v, expires in _PENDING_STATES.items() if expires < now]:
+        del _PENDING_STATES[value]
+    state = secrets.token_urlsafe(24)
+    _PENDING_STATES[state] = now + _STATE_TTL_SECONDS
+    return web.json_response({"state": state})
+
+
+def _state_is_ours(state) -> bool:
+    """True once per state we issued in the last ten minutes."""
+    return bool(state) and _PENDING_STATES.pop(state, 0.0) >= time.time()
 
 
 async def handle_google_status(request):
@@ -56,6 +78,10 @@ async def handle_oauth_callback(request):
 
     if not code:
         return web.json_response({"error": "No authorization code received"}, status=400)
+
+    if not _state_is_ours(state):
+        # Not a sign-in started from the JARVIS settings: someone else's link.
+        return web.json_response({"error": "Unknown or expired sign-in request"}, status=400)
 
     print(f"🔐 [BACKEND] Exchanging code for tokens...")
 

@@ -52,8 +52,8 @@ def _turn_detection_config() -> dict[str, Any]:
     # We never want the voice layer to answer or barge in on its own: the
     # orchestrator owns replies, and speak() responses must not be cancelled.
     if semantic_turns_enabled():
-        # "low" waits longer on unfinished phrases ("remind me ...").
-        eagerness = os.getenv("JARVIS_TURN_EAGERNESS", "low")
+        # "low" waits longest on unfinished phrases ("remind me ..."), "high" answers soonest.
+        eagerness = os.getenv("JARVIS_TURN_EAGERNESS", "auto")
         base: dict[str, Any] = {"type": "semantic_vad", "eagerness": eagerness}
     else:
         base = {"type": "server_vad"}
@@ -402,6 +402,29 @@ def _voice_layer_instructions() -> str:
     )
 
 
+def instant_ack_enabled() -> bool:
+    """Say a short "Hmm, Nvidia, let me look" the moment the user stops (default on)."""
+    return os.getenv("JARVIS_INSTANT_ACK", "true").lower() != "false"
+
+
+_ACK_INSTRUCTIONS = (
+    "The user just said something to you; their audio is the input. Do NOT answer it "
+    "and do not do what it asks: someone else is fetching the answer right now. You are "
+    "only the natural first reaction of a person who has just been asked something. "
+    "Choose exactly one of two reactions.\n"
+    "A) The request needs something looked up or checked (web, news, prices, weather, "
+    "mail, calendar, files, notes, people): say ONE very short acknowledgement, at most "
+    "eight words, that names THEIR topic and says you are looking, thinking aloud the "
+    "way a person does - a soft 'Hmm,' then the topic, then that you'll look. Use the "
+    "topic from their words, vary the phrasing every time, calm British J.A.R.V.I.S. "
+    "voice, said once.\n"
+    "B) Anything else - a greeting, thanks, small talk, a yes or no, the time or date, "
+    "a command to play, pause or change music or volume, a reminder or timer, or a "
+    "sentence that is unfinished: say only 'Mm.' and nothing more.\n"
+    "Never explain, never refuse, never say anything other than A or B."
+)
+
+
 def _parse_mail_draft_preview(output: str) -> dict[str, Any] | None:
     """Parse the structured draft preview returned by mail_send."""
     if not output.startswith("DRAFT (not sent yet - ask the user to confirm):"):
@@ -474,6 +497,10 @@ class RealtimeSession:
         # item_id -> transcript of the user's audio; collected by main.py after speaker verification
         self._input_transcripts: dict[str, str] = {}
         self._input_transcript_events: dict[str, asyncio.Event] = {}
+        # Instant acknowledgement: only the first output item is played (the model
+        # sometimes repeats itself in a second one); ack_spoke = the user heard it.
+        self._ack_active: bool = False
+        self.ack_spoke: bool = False
 
     def reset_turn(self) -> None:
         """Reset the assistant turn state without touching the socket."""
@@ -706,6 +733,42 @@ class RealtimeSession:
             finally:
                 self._speak_active = False
 
+    async def acknowledge(self, item_id: str, *, timeout: float = 6.0) -> None:
+        """React aloud to the user's just-committed audio ("Hmm, Nvidia, let me look")
+        while the orchestrator works. Speech-to-speech, so it starts in about half a
+        second; the answer queues behind it on the speak lock."""
+        if not item_id:
+            return
+        if self._speak_lock is None:
+            self._speak_lock = asyncio.Lock()
+
+        async with self._speak_lock:
+            done = self._response_done_event
+            if done is not None:
+                done.clear()
+            self._speak_active = True
+            self._ack_active = True
+            self.ack_spoke = False
+            try:
+                await self.send_event({
+                    "type": "response.create",
+                    "response": {
+                        "conversation": "none",
+                        "output_modalities": ["audio"],
+                        "instructions": _ACK_INSTRUCTIONS,
+                        "input": [{"type": "item_reference", "id": item_id}],
+                    },
+                })
+                if done is not None:
+                    try:
+                        await asyncio.wait_for(done.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        log.warning("ack.timeout")
+                log.info("💬 ack", spoke=self.ack_spoke, text=self.response_buffer[:80])
+            finally:
+                self._speak_active = False
+                self._ack_active = False
+
     async def _speak_direct_text(self, text: str) -> None:
         """Backwards-compatible alias - all speech now uses the single voice."""
         await self.speak(text)
@@ -757,7 +820,6 @@ class RealtimeSession:
             audio_delta = data.get("delta", "")
             if audio_delta:
                 self._response_audio_seen = True
-                log.info(f"🎵 {evt_type} | {len(audio_delta)} chars")
                 if self.on_audio:
                     try:
                         audio_bytes = base64.b64decode(audio_delta)
@@ -898,6 +960,13 @@ class RealtimeSession:
 
     async def _handle_pump_event(self, data: dict[str, Any]) -> None:
         evt_type = data.get("type", "")
+
+        if self._ack_active and evt_type.startswith("response.output_audio"):
+            if data.get("output_index", 0) > 0:
+                return  # the acknowledgement said twice
+            if evt_type == "response.output_audio_transcript.delta":
+                # A bare "Mm." is a listening sound, not an announcement.
+                self.ack_spoke = len((self.response_buffer + (data.get("delta") or "")).split()) >= 3
 
         if evt_type == "error":
             err = (data.get("error") or {})

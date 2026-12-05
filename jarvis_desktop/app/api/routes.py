@@ -11,6 +11,7 @@ def register_routes(app):
 
     app.router.add_get('/api/google/status', handlers.handle_google_status)
     app.router.add_post('/api/google/disconnect', handlers.handle_google_disconnect)
+    app.router.add_get('/api/google/auth_state', handlers.handle_google_auth_state)
     app.router.add_get('/auth/callback', handlers.handle_oauth_callback)
     app.router.add_get('/auth/success', handlers.handle_auth_success)
 

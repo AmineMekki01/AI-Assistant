@@ -117,6 +117,9 @@ async def test_system_control_branches(monkeypatch):
 
     assert await system_control.computer_open_app("Safari") == "Opened Safari"
     assert fallback_calls[0] == ["open", "-a", "Safari"]
+    hostile = 'Finder" to do shell script "touch /tmp/x'
+    await system_control.computer_open_app(hostile)
+    assert fallback_calls[1] == ["open", "-a", hostile]  # one argument, no script
     assert await system_control.computer_open_app("") == "Error: app name required"
     assert await system_control.computer_open_url("example.com") == "Opened https://example.com"
     assert await system_control.computer_open_url("") == "Error: URL required"
